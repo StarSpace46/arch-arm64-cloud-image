@@ -1,9 +1,6 @@
 name: Build Arch ARM64 Cloud Image (Orchestrated)
 
 on:
-  schedule:
-    # Run on the 1st of every month at 00:00 UTC
-    - cron: '0 0 1 * *'
   workflow_dispatch:
     inputs:
       debug:
@@ -19,10 +16,39 @@ jobs:
     name: Build Image on Ephemeral Builder
     runs-on: self-hosted
     timeout-minutes: 60
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Compute Release Tag
+        id: release-meta
+        run: |
+          tag="v$(date -u +%Y.%m.%d)"
+          name="Arch Linux ARM64 Cloud Image - $(date -u '+%B %Y')"
+          build_date="$(date -u +%Y-%m-%d)"
+
+          # Stop before any VM is created if today's release tag already exists
+          # (git ls-remote --exit-code: 0 = found, 2 = not found, anything else = could not check)
+          rc=0
+          git ls-remote --exit-code --tags origin "refs/tags/${tag}" > /dev/null || rc=$?
+          if [ "${rc}" -eq 0 ]; then
+            echo "ERROR: tag ${tag} already exists; a release for today has already been made"
+            exit 1
+          elif [ "${rc}" -ne 2 ]; then
+            echo "ERROR: could not check whether tag ${tag} exists (git ls-remote exit ${rc})"
+            exit 1
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "name=${name}"
+            echo "date=${build_date}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Release will be ${tag} (${name})"
 
       - name: Setup OpenStack Environment
         run: |
@@ -155,16 +181,17 @@ jobs:
             output/*.sha256
           retention-days: 30
 
-      - name: Create Release (on schedule)
-        if: github.event_name == 'schedule'
-        uses: softprops/action-gh-release@v1
+      - name: Create Release
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2.6.2
         with:
-          tag_name: v${{ github.run_number }}-$(date +%Y%m)
-          name: Arch Linux ARM64 Cloud Image - $(date +%Y-%m)
+          tag_name: ${{ steps.release-meta.outputs.tag }}
+          name: ${{ steps.release-meta.outputs.name }}
+          target_commitish: ${{ github.sha }}
           body: |
             Monthly automated build of Arch Linux ARM64 cloud image.
 
-            **Build Date**: $(date +%Y-%m-%d)
+            **Build Date**: ${{ steps.release-meta.outputs.date }}
             **Run ID**: ${{ github.run_id }}
 
             ## Download
