@@ -1,6 +1,10 @@
 #!/bin/bash
 # Tests for build.sh: the image ships no pacman keyring and makes its own at first boot (T1, T2), the build's
 # signature policy (T3), the build keyring removed when a build fails (T4), and the script as a whole (T5).
+# Further: the keyring's consumers wait for it (T1b), a first boot that did not finish is tried again and a
+# complete keyring is never replaced (T1c), the secret-key check reads file contents (T2b), the build's own order
+# of steps (T3b), and what a failed build keeps (T4b). T6, the unit and its consumers under a booting systemd, is
+# tests/first-boot-keyring-boot.sh, run from the host that runs the containers.
 #
 # Run as root in a disposable Arch Linux userland, for example a container started with --privileged:
 #   bash tests/first-boot-keyring.sh
@@ -41,6 +45,10 @@ trap finish EXIT
 
 UNIT_NAME="pacman-keyring-init.service"
 PKG_BAD_POLICIES="PackageNever PackageOptional PackageTrustAll"
+# The first-boot unit's helper, as build.sh installs it, and the units that need the keyring
+HELPER="/usr/local/sbin/pacman-keyring-firstboot"
+CONSUMERS="archlinux-keyring-wkd-sync.service cloud-config.service cloud-final.service"
+export HELPER
 
 # --- Loading build.sh ---------------------------------------------------------------------------------------
 # build.sh must be loadable without running its build. If its last call to main is not guarded, the tests load
@@ -84,28 +92,52 @@ master_fpr() {
         | awk -F: '/^sec:/ { want = 1; next } want && /^fpr:/ { print $10; exit }'
 }
 
-# Run the unit's ExecStartPre= and ExecStart= commands, in that order, against a root directory: each
-# /etc/pacman.d path in them is moved under the root. Fails at the first command that fails, as systemd does.
+# A command from the unit, with each /etc/pacman.d path and the helper's path moved under a root directory
+map_cmd() {
+    local root="$1" cmd="$2"
+    cmd="${cmd//\/etc\/pacman.d/${root}/etc/pacman.d}"
+    cmd="${cmd//"${HELPER}"/${root}${HELPER}}"
+    printf '%s' "${cmd}"
+}
+export -f map_cmd
+
+# Run the unit's ExecCondition=, ExecStartPre= and ExecStart= commands, in that order, against a root directory,
+# as systemd does: an ExecCondition= command exiting 1 to 254 skips the rest (returns 3); any other failure stops
+# at that command (returns 1).
 run_unit_commands() {
-    local root="$1" unit="$2" line cmd
-    for key in ExecStartPre ExecStart; do
+    local root="$1" unit="$2" key line cmd rc
+    for key in ExecCondition ExecStartPre ExecStart; do
         while IFS= read -r line; do
-            cmd="${line#"${key}"=}"
-            cmd="${cmd//\/etc\/pacman.d/${root}/etc/pacman.d}"
+            cmd="$(map_cmd "${root}" "${line#"${key}"=}")"
             echo "  run: ${cmd}"
             bash -c "${cmd}" 2>&1 | sed 's/^/    /'
-            [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "  failed: ${cmd}"; return 1; }
+            rc="${PIPESTATUS[0]}"
+            if [ "${key}" = ExecCondition ] && [ "${rc}" -ge 1 ] && [ "${rc}" -le 254 ]; then
+                echo "  skipped by its condition: ${cmd}"
+                return 3
+            fi
+            [ "${rc}" -eq 0 ] || { echo "  failed (exit ${rc}): ${cmd}"; return 1; }
         done < <(grep "^${key}=" "${unit}")
     done
 }
 export -f run_unit_commands
 
-# The unit's own condition, read from it: true when the unit would run on that root
+# The unit's own conditions, read from it: returns 0 when the unit would run on that root, 1 when it would be
+# skipped, 2 when its condition command fails (the unit fails). Reads ConditionPathExists=! and ExecCondition=.
 unit_would_run() {
-    local root="$1" unit="$2" path
-    path="$(sed -n 's/^ConditionPathExists=!//p' "${unit}")"
-    [ -n "${path}" ] || return 2
-    [ ! -e "${root}${path}" ] && [ ! -L "${root}${path}" ]
+    local root="$1" unit="$2" path line cmd rc
+    while IFS= read -r path; do
+        if [ -e "${root}${path}" ] || [ -L "${root}${path}" ]; then return 1; fi
+    done < <(sed -n 's/^ConditionPathExists=!//p' "${unit}")
+    while IFS= read -r line; do
+        cmd="$(map_cmd "${root}" "${line#ExecCondition=}")"
+        bash -c "${cmd}" >/dev/null 2>&1
+        rc=$?
+        [ "${rc}" -eq 0 ] && continue
+        [ "${rc}" -le 254 ] && return 1
+        return 2
+    done < <(grep '^ExecCondition=' "${unit}")
+    return 0
 }
 
 # Every key a shipped keyring marks trusted is present with full or ultimate validity; every revoked key is
@@ -166,8 +198,10 @@ t1() {
     [ "$(readlink "${link}")" = "/etc/systemd/system/${UNIT_NAME}" ] \
         && pass "T1 unit enabled by a link in multi-user.target.wants" || fail "T1 enable link missing or wrong: $(readlink "${link}")"
     grep -qx 'Type=oneshot' "${unit}" && pass "T1 Type=oneshot" || fail "T1 not a oneshot unit"
-    [ "$(sed -n 's/^ConditionPathExists=!//p' "${unit}")" = "/etc/pacman.d/gnupg" ] \
-        && pass "T1 runs only when /etc/pacman.d/gnupg does not exist" || fail "T1 no ConditionPathExists=!/etc/pacman.d/gnupg"
+    # Whether to run is decided by the keyring's completeness (T1c), not by the directory's existence
+    grep -qx "ExecCondition=${HELPER} needed /etc/pacman.d/gnupg" "${unit}" \
+        && pass "T1 runs only when /etc/pacman.d/gnupg is not a complete keyring (ExecCondition=)" \
+        || fail "T1 no ExecCondition=${HELPER} needed /etc/pacman.d/gnupg"
     local before after u
     before=" $(sed -n 's/^Before=//p' "${unit}" | tr '\n' ' ') "
     after=" $(sed -n 's/^After=//p' "${unit}" | tr '\n' ' ') "
@@ -188,8 +222,15 @@ t1() {
         mkdir -p "${vd}"
         printf '[Unit]\nDescription=control\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' > "${vd}/control-unit.service"
         if systemd-analyze verify --man=no "${vd}/control-unit.service" >"${vd}/control.out" 2>&1; then
-            cp "${unit}" "${vd}/${UNIT_NAME}"
-            if systemd-analyze verify --man=no "${vd}/${UNIT_NAME}" >"${vd}/unit.out" 2>&1 && [ ! -s "${vd}/unit.out" ]; then
+            # Inside a root holding the unit, its helper and the commands it names (they are looked up there)
+            local vr="${vd}/root" exe
+            mkdir -p "${vr}/etc/systemd/system"
+            cp "${unit}" "${vr}/etc/systemd/system/${UNIT_NAME}"
+            [ -e "${r1}${HELPER}" ] && mkdir -p "${vr}$(dirname "${HELPER}")" && cp "${r1}${HELPER}" "${vr}${HELPER}"
+            while IFS= read -r exe; do
+                [ -e "${vr}${exe}" ] || { mkdir -p "${vr}$(dirname "${exe}")" && cp "${exe}" "${vr}${exe}"; }
+            done < <(sed -n 's/^Exec[A-Za-z]*=[-@:+!]*\([^ ]*\).*/\1/p' "${unit}" | sort -u)
+            if systemd-analyze verify --man=no --root="${vr}" "${UNIT_NAME}" >"${vd}/unit.out" 2>&1 && [ ! -s "${vd}/unit.out" ]; then
                 pass "T1 systemd-analyze verify: no findings"
             else
                 sed 's/^/    /' "${vd}/unit.out"
@@ -263,6 +304,218 @@ t1() {
     fi
 }
 
+# --- T1b: the keyring's consumers wait for it -----------------------------------------------------------------
+# Every drop-in for a unit under a root, as "key=value" lines of its [Unit] section
+dropin_keys() {
+    local root="$1" u="$2" f
+    for f in "${root}/etc/systemd/system/${u}.d/"*.conf; do
+        [ -f "$f" ] || continue
+        grep -E '^(Requires|Requisite|After|Wants|BindsTo)=' "$f"
+    done
+}
+
+# 0 if a consumer's drop-ins require the keyring unit (Requires= or Requisite=) and order it after (After=)
+consumer_waits() {
+    local root="$1" u="$2" keys req aft
+    keys="$(dropin_keys "${root}" "${u}")"
+    req=" $(printf '%s\n' "${keys}" | sed -n 's/^\(Requires\|Requisite\)=//p' | tr '\n' ' ') "
+    aft=" $(printf '%s\n' "${keys}" | sed -n 's/^After=//p' | tr '\n' ' ') "
+    case "${req}" in *" ${UNIT_NAME} "*) ;; *) echo "  ${u}: no Requires= or Requisite= on ${UNIT_NAME}"; return 1 ;; esac
+    case "${aft}" in *" ${UNIT_NAME} "*) ;; *) echo "  ${u}: no After= on ${UNIT_NAME}"; return 1 ;; esac
+}
+
+t1b() {
+    echo "== T1b the keyring's consumers wait for it (static)"
+    if ! has_function write_keyring_init_unit; then fail "T1b build.sh has no write_keyring_init_unit"; return; fi
+    local r="${WORK}/t1b/root" u keys
+    mkdir -p "${r}/etc/pacman.d"
+    if ! ( load_build "${WORK}/t1b/build" "${WORK}/t1b/mnt" && write_keyring_init_unit "$r" ); then
+        fail "T1b write_keyring_init_unit failed"
+        return
+    fi
+    for u in ${CONSUMERS}; do
+        echo "  drop-ins for ${u}:"
+        dropin_keys "$r" "$u" | sed 's/^/    | /'
+        if consumer_waits "$r" "$u"; then
+            pass "T1b ${u} requires ${UNIT_NAME} and starts after it"
+        else
+            fail "T1b ${u} does not wait for ${UNIT_NAME}"
+        fi
+    done
+    # sshd keeps ordering only: a VM whose keyring failed must still be reachable
+    keys="$(dropin_keys "$r" sshd.service)"
+    if printf '%s\n' "${keys}" | grep -qE "^(Requires|Requisite|BindsTo)=.*${UNIT_NAME}"; then
+        fail "T1b sshd.service requires ${UNIT_NAME} (a failed keyring would make the VM unreachable)"
+    else
+        pass "T1b sshd.service does not require ${UNIT_NAME}"
+    fi
+    grep -q '^Before=.*sshd.service' "${r}/etc/systemd/system/${UNIT_NAME}" \
+        && pass "T1b sshd.service still ordered after the keyring unit (Before= in the unit)" \
+        || fail "T1b the keyring unit is no longer ordered Before=sshd.service"
+    [ -x "${r}${HELPER}" ] && pass "T1b helper installed at ${HELPER}" || fail "T1b helper ${HELPER} missing or not executable"
+
+    # systemd-analyze verify on the unit and on stub consumers of the same names carrying the drop-ins
+    if have systemd-analyze; then
+        local vd="${WORK}/t1b/verify" out
+        mkdir -p "${vd}/etc/systemd/system"
+        cp -a "${r}/." "${vd}/"
+        for u in ${CONSUMERS} sshd.service; do
+            printf '[Unit]\nDescription=stub %s\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' "$u" \
+                > "${vd}/etc/systemd/system/${u}"
+        done
+        # Commands are looked up inside the root: copy in each one the units name
+        local exe
+        while IFS= read -r exe; do
+            [ -e "${vd}${exe}" ] || { mkdir -p "${vd}$(dirname "${exe}")" && cp "${exe}" "${vd}${exe}"; }
+        done < <(sed -n 's/^Exec[A-Za-z]*=[-@:+!]*\([^ ]*\).*/\1/p' "${vd}/etc/systemd/system/"*.service | sort -u)
+        out="$(systemd-analyze verify --man=no --root="${vd}" "${UNIT_NAME}" ${CONSUMERS} sshd.service 2>&1)"
+        printf '%s\n' "${out}" | sed 's/^/    /'
+        if [ -z "${out}" ]; then
+            pass "T1b systemd-analyze verify: no finding on the unit, the stub consumers or their drop-ins"
+        else
+            fail "T1b systemd-analyze verify reported the above"
+        fi
+        # Control: verify reads the drop-ins (an unknown key in one is reported)
+        u="${CONSUMERS%% *}"
+        printf '[Unit]\nNoSuchKey=1\n' > "${vd}/etc/systemd/system/${u}.d/zz-control.conf"
+        out="$(systemd-analyze verify --man=no --root="${vd}" "${u}" 2>&1)"
+        rm -f "${vd}/etc/systemd/system/${u}.d/zz-control.conf"
+        if printf '%s\n' "${out}" | grep -q 'NoSuchKey'; then
+            pass "T1b control: systemd-analyze verify reads the drop-ins (an unknown key in one is reported)"
+        else
+            printf '%s\n' "${out}" | sed 's/^/    /'
+            fail "T1b control: an unknown key in a drop-in was not reported, so the drop-ins were not read"
+        fi
+    else
+        skip "T1b systemd-analyze not present"
+    fi
+
+    # Positive control: a drop-in without the requirement fails the test
+    local pc="${WORK}/t1b/pc" f
+    cp -a "$r" "$pc"
+    u="${CONSUMERS%% *}"
+    for f in "${pc}/etc/systemd/system/${u}.d/"*.conf; do
+        [ -f "$f" ] && sed -i -E '/^(Requires|Requisite)=/d' "$f"
+    done
+    if consumer_waits "$pc" "$u" >/dev/null; then
+        fail "T1b positive control: a drop-in with ordering only was accepted"
+    else
+        pass "T1b positive control: a drop-in with ordering only (no Requires=) is rejected"
+    fi
+}
+
+# --- T1c: the retry condition and interruptions -------------------------------------------------------------
+t1c() {
+    echo "== T1c retry condition and interruptions"
+    if ! have pacman-key || ! have gpg; then skip "T1c needs pacman-key and gpg"; return; fi
+    if ! has_function write_keyring_init_unit; then fail "T1c build.sh has no write_keyring_init_unit"; return; fi
+    local base="${WORK}/t1c" r rc unit name fpr fpr2
+    mkdir -p "${base}"
+    newroot() {
+        r="${base}/$1"
+        mkdir -p "${r}/etc/pacman.d"
+        ( load_build "${base}/build" "${base}/mnt" && write_keyring_init_unit "$r" ) || return 1
+        unit="${r}/etc/systemd/system/${UNIT_NAME}"
+    }
+    is_complete_by_unit() { ! unit_would_run "$1" "$2"; }
+
+    # No keyring: runs, ends with a complete keyring, and the condition is then false
+    newroot none || { fail "T1c could not write the unit"; return; }
+    unit_would_run "$r" "$unit" && pass "T1c no keyring: the unit would run" || fail "T1c no keyring: the unit would not run"
+    run_unit_commands "$r" "$unit" >"${base}/none.out" 2>&1; rc=$?
+    [ "$rc" = 0 ] && [ "$(secret_count "${r}/etc/pacman.d/gnupg")" = 1 ] \
+        && pass "T1c no keyring: the run makes a keyring with one secret key" || { tail -n 5 "${base}/none.out"; fail "T1c no keyring: rc=${rc}"; }
+    is_complete_by_unit "$r" "$unit" && pass "T1c no keyring: afterwards the condition is false (complete)" \
+        || fail "T1c no keyring: afterwards the unit would run again"
+
+    # An empty /etc/pacman.d/gnupg (made by a consumer): the condition still holds; the run moves it aside
+    newroot empty || { fail "T1c could not write the unit"; return; }
+    mkdir -p "${r}/etc/pacman.d/gnupg"
+    unit_would_run "$r" "$unit" && pass "T1c empty gnupg: the unit would run" || fail "T1c empty gnupg: the unit would be skipped"
+    run_unit_commands "$r" "$unit" >"${base}/empty.out" 2>&1; rc=$?
+    grep -i 'aside' "${base}/empty.out" | sed 's/^/  /'
+    if [ "$rc" = 0 ] && [ "$(secret_count "${r}/etc/pacman.d/gnupg")" = 1 ] && compgen -G "${r}/etc/pacman.d/gnupg.incomplete-*" >/dev/null; then
+        pass "T1c empty gnupg: moved aside ($(basename "$(echo "${r}"/etc/pacman.d/gnupg.incomplete-*)")), a complete keyring made"
+    else
+        tail -n 8 "${base}/empty.out" | sed 's/^/  /'
+        fail "T1c empty gnupg: rc=${rc}, not moved aside and replaced"
+    fi
+    is_complete_by_unit "$r" "$unit" && pass "T1c empty gnupg: afterwards complete" || fail "T1c empty gnupg: afterwards still incomplete"
+
+    # A keyring left by --init alone (--populate never ran): as an empty one
+    newroot initonly || { fail "T1c could not write the unit"; return; }
+    pacman-key --gpgdir "${r}/etc/pacman.d/gnupg" --init >/dev/null 2>&1
+    gpgconf --homedir "${r}/etc/pacman.d/gnupg" --kill all >/dev/null 2>&1
+    fpr="$(master_fpr "${r}/etc/pacman.d/gnupg")"
+    unit_would_run "$r" "$unit" && pass "T1c --init only: the unit would run" || fail "T1c --init only: the unit would be skipped"
+    run_unit_commands "$r" "$unit" >"${base}/initonly.out" 2>&1; rc=$?
+    fpr2="$(master_fpr "${r}/etc/pacman.d/gnupg")"
+    if [ "$rc" = 0 ] && [ -n "${fpr2}" ] && [ "${fpr2}" != "${fpr}" ] && compgen -G "${r}/etc/pacman.d/gnupg.incomplete-*" >/dev/null \
+        && check_populated "${r}/etc/pacman.d/gnupg" >/dev/null; then
+        pass "T1c --init only: moved aside, a new populated keyring made"
+    else
+        tail -n 8 "${base}/initonly.out" | sed 's/^/  /'
+        fail "T1c --init only: rc=${rc}, not replaced by a populated keyring"
+    fi
+
+    # Interrupted before the rename: a complete gnupg.firstboot and no gnupg. The next run starts over.
+    newroot prerename || { fail "T1c could not write the unit"; return; }
+    pacman-key --gpgdir "${r}/etc/pacman.d/gnupg.firstboot" --init >/dev/null 2>&1
+    pacman-key --gpgdir "${r}/etc/pacman.d/gnupg.firstboot" --populate >/dev/null 2>&1
+    gpgconf --homedir "${r}/etc/pacman.d/gnupg.firstboot" --kill all >/dev/null 2>&1
+    unit_would_run "$r" "$unit" && pass "T1c interrupted before the rename: the unit would run" || fail "T1c interrupted before the rename: skipped"
+    run_unit_commands "$r" "$unit" >"${base}/prerename.out" 2>&1; rc=$?
+    if [ "$rc" = 0 ] && [ ! -e "${r}/etc/pacman.d/gnupg.firstboot" ] && [ "$(secret_count "${r}/etc/pacman.d/gnupg")" = 1 ] \
+        && is_complete_by_unit "$r" "$unit"; then
+        pass "T1c interrupted before the rename: the next run ends complete, nothing left under the temporary name"
+    else
+        tail -n 8 "${base}/prerename.out" | sed 's/^/  /'
+        fail "T1c interrupted before the rename: rc=${rc}"
+    fi
+
+    # A complete keyring made by the README's own steps: the condition is false, the unit skipped, nothing changes
+    newroot readme || { fail "T1c could not write the unit"; return; }
+    rm -rf "${r}/etc/pacman.d/gnupg"
+    pacman-key --gpgdir "${r}/etc/pacman.d/gnupg" --init >/dev/null 2>&1
+    pacman-key --gpgdir "${r}/etc/pacman.d/gnupg" --populate >/dev/null 2>&1
+    gpgconf --homedir "${r}/etc/pacman.d/gnupg" --kill all >/dev/null 2>&1
+    fpr="$(master_fpr "${r}/etc/pacman.d/gnupg")"
+    if unit_would_run "$r" "$unit"; then fail "T1c README keyring: the unit would run (and replace it)"; else pass "T1c README keyring: condition false, the unit is skipped"; fi
+    run_unit_commands "$r" "$unit" >"${base}/readme.out" 2>&1; rc=$?
+    [ "$rc" = 3 ] && [ "$(master_fpr "${r}/etc/pacman.d/gnupg")" = "${fpr}" ] && ! compgen -G "${r}/etc/pacman.d/gnupg.incomplete-*" >/dev/null \
+        && pass "T1c README keyring: skipped, master key unchanged, nothing moved" || fail "T1c README keyring: rc=${rc}, the keyring changed"
+
+    # --populate fails (no keyrings under /usr/share/pacman/keyrings): the run fails, the condition still holds
+    if have unshare && have mount; then
+        newroot popfail || { fail "T1c could not write the unit"; return; }
+        local empty="${base}/empty-keyrings"
+        mkdir -p "${empty}"
+        unshare -m bash -c 'mount --bind "$1" /usr/share/pacman/keyrings || exit 99; run_unit_commands "$2" "$3"' \
+            _ "${empty}" "$r" "$unit" >"${base}/popfail.out" 2>&1
+        rc=$?
+        tail -n 3 "${base}/popfail.out" | sed 's/^/  /'
+        if [ "$rc" = 99 ]; then
+            skip "T1c populate failure: cannot bind-mount here"
+        elif [ "$rc" = 1 ] && unit_would_run "$r" "$unit"; then
+            pass "T1c populate failure: the run fails and the condition still holds for the next boot"
+        else
+            fail "T1c populate failure: rc=${rc}, condition now $(unit_would_run "$r" "$unit" && echo true || echo false)"
+        fi
+    else
+        skip "T1c populate failure needs unshare and mount"
+    fi
+
+    # Positive control: the round-1 condition, given the empty-directory root, reads false (would skip)
+    newroot pc || { fail "T1c could not write the unit"; return; }
+    mkdir -p "${r}/etc/pacman.d/gnupg"
+    printf '[Unit]\nConditionPathExists=!/etc/pacman.d/gnupg\n[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' > "${base}/round1.service"
+    if unit_would_run "$r" "${base}/round1.service"; then
+        fail "T1c positive control: the round-1 condition was not read as skipping an empty gnupg"
+    else
+        pass "T1c positive control: the round-1 condition skips an empty gnupg, which the empty-gnupg case rejects"
+    fi
+}
+
 # --- T2: nothing secret left in the image -------------------------------------------------------------------
 t2() {
     echo "== T2 nothing secret left in the target"
@@ -312,6 +565,84 @@ t2() {
         fail "T2 positive control: stray secret key file not caught (rc=${rc})"
     fi
     rm -rf "${m}"
+}
+
+# --- T2b: the secret-key check reads contents, whatever the name --------------------------------------------
+t2b() {
+    echo "== T2b the secret-key check reads file contents"
+    if ! have gpg; then skip "T2b needs gpg"; return; fi
+    local base="${WORK}/t2b" h out rc n=0 form path keyfile
+    h="${base}/home"
+    mkdir -p "${base}" && mkdir -m 700 "$h"
+    # One throwaway key, made here and removed at exit
+    gpg --homedir "$h" --batch --passphrase '' --quick-gen-key 'test key <test@example.invalid>' default default never >/dev/null 2>&1
+    local fpr
+    fpr="$(gpg --homedir "$h" --batch --with-colons --list-secret-keys 2>/dev/null | awk -F: '/^fpr:/ { print $10; exit }')"
+    [ -n "${fpr}" ] || { fail "T2b could not make a test key"; return; }
+    keyfile="$(find "$h/private-keys-v1.d" -type f -name '*.key' | head -n 1)"
+    xs() { gpg --homedir "$h" --batch --pinentry-mode loopback --passphrase '' "$@" 2>/dev/null; }
+
+    # A target root holding a copy of the userland's /etc/pacman.d without its keyring, plus at most one planted form
+    newtarget() {
+        n=$((n + 1))
+        m="${base}/mnt${n}"
+        mkdir -p "${m}/etc/pacman.d"
+        find /etc/pacman.d -mindepth 1 -maxdepth 1 ! -name gnupg -exec cp -a {} "${m}/etc/pacman.d/" \;
+    }
+    run_check() { ( load_build "${base}/build${n}" "$m" && check_target_keyring_absent ) 2>&1; }
+    expect_fail() {
+        local what="$1" path="$2"
+        out="$(run_check)"; rc=$?
+        printf '%s\n' "${out}" | grep -E 'ERROR|secret|not a regular|read' | head -n 3 | sed 's/^/    /'
+        if [ "$rc" -ne 0 ] && printf '%s\n' "${out}" | grep -qF "${path}"; then
+            pass "T2b ${what}: the check fails, naming ${path#"${m}"}"
+        else
+            fail "T2b ${what}: the check did not fail naming ${path#"${m}"} (rc=${rc})"
+        fi
+    }
+
+    # Negative control: the userland's own /etc/pacman.d, no keyring
+    local m
+    newtarget
+    out="$(run_check)"; rc=$?
+    printf '%s\n' "${out}" | tail -n 1 | sed 's/^/    /'
+    [ "$rc" = 0 ] && pass "T2b negative control: the userland's /etc/pacman.d without gnupg passes ($(ls "${m}/etc/pacman.d" | tr '\n' ' '))" \
+        || fail "T2b negative control: a clean /etc/pacman.d fails the check (rc=${rc})"
+
+    newtarget; path="${m}/etc/pacman.d/mirrorlist.orig"; xs --export-secret-keys "${fpr}" > "${path}"
+    expect_fail "binary secret-key export named mirrorlist.orig" "${path}"
+    newtarget; path="${m}/etc/pacman.d/mirrorlist.bak"; xs --export-secret-subkeys "${fpr}" > "${path}"
+    expect_fail "binary secret-subkey export named mirrorlist.bak" "${path}"
+    newtarget; path="${m}/etc/pacman.d/notes"; { echo "# notes"; xs --armor --export-secret-keys "${fpr}"; } > "${path}"
+    expect_fail "armored secret-key export after text, named notes" "${path}"
+    newtarget; path="${m}/etc/pacman.d/servers"; { xs --armor --export "${fpr}"; echo "text between"; xs --armor --export-secret-subkeys "${fpr}"; } > "${path}"
+    expect_fail "armored secret-subkey block after a public-key block" "${path}"
+    newtarget; path="${m}/etc/pacman.d/mirrorlist.d"; { echo "Server = https://example.invalid/\$repo"; xs --export-secret-subkeys "${fpr}"; } > "${path}"
+    expect_fail "binary secret-subkey export appended to a text file" "${path}"
+    newtarget; mkdir -p "${m}/etc/pacman.d/hooks"; path="${m}/etc/pacman.d/hooks/local.hook"; cp "${keyfile}" "${path}"
+    expect_fail "a private-keys-v1.d key file, moved and renamed" "${path}"
+    newtarget; path="${m}/etc/pacman.d/mirrorlist.link"; ln -s /etc/hostname "${path}"
+    expect_fail "a symlink" "${path}"
+    newtarget; path="${m}/etc/pacman.d/fifo"; mkfifo "${path}"
+    expect_fail "a named pipe" "${path}"
+
+    # An unreadable file: a file whose read fails even for root (a write-only proc file bound over it)
+    if have unshare && have mount && [ -e /proc/sys/vm/compact_memory ]; then
+        newtarget; path="${m}/etc/pacman.d/unreadable"; : > "${path}"
+        out="$(unshare -m bash -c 'mount --bind /proc/sys/vm/compact_memory "$1" || exit 99; cat "$1" >/dev/null 2>&1 && exit 98
+            load_build "$2" "$3" && check_target_keyring_absent' _ "${path}" "${base}/build${n}" "$m" 2>&1)"; rc=$?
+        printf '%s\n' "${out}" | grep -E 'ERROR|read' | head -n 3 | sed 's/^/    /'
+        if [ "$rc" = 99 ] || [ "$rc" = 98 ]; then
+            skip "T2b unreadable file: cannot make a file whose read fails here (rc=${rc})"
+        elif [ "$rc" -ne 0 ] && printf '%s\n' "${out}" | grep -qF "${path}"; then
+            pass "T2b an unreadable file: the check fails, naming /etc/pacman.d/unreadable"
+        else
+            fail "T2b an unreadable file: the check did not fail naming it (rc=${rc})"
+        fi
+    else
+        skip "T2b unreadable file needs unshare, mount and /proc/sys/vm/compact_memory"
+    fi
+    gpgconf --homedir "$h" --kill all >/dev/null 2>&1
 }
 
 # --- T3: the build's signature policy -----------------------------------------------------------------------
@@ -438,9 +769,207 @@ t4() {
     printf '%s\n' "${out}" | sed 's/^/  /'
     [ ! -e "$b/gnupg" ] && pass "T4 build keyring removed" || fail "T4 build keyring still in BUILD_DIR"
     [ ! -e "$b/pacman.conf" ] && pass "T4 build pacman.conf removed" || fail "T4 build pacman.conf still in BUILD_DIR"
-    [ -f "$b/test-image.raw" ] && pass "T4 raw image kept" || fail "T4 raw image removed"
+    # The image was never mounted, so its keyring was never checked in this run: the raw image goes (T4b)
+    [ ! -e "$b/test-image.raw" ] && pass "T4 raw image removed (its keyring never checked in this run)" || fail "T4 raw image kept, never checked"
     gpgconf --homedir "$b/gnupg" --kill all >/dev/null 2>&1
     rm -rf "$b"
+}
+
+# --- T4b: what a failed build keeps -------------------------------------------------------------------------
+# One case: a build directory with a build keyring, its pacman.conf and a raw image; a target root standing in
+# for the mount. MOUNTED=1 makes mountpoint say the target is mounted; RM_FAIL=1 makes removing the target's
+# keyring fail; VERIFIED=1 sets the flag the check sets when it passes. Prints cleanup's output.
+t4b_case() {
+    local name="$1" b="${WORK}/t4b/$1/build" m="${WORK}/t4b/$1/mnt"
+    mkdir -p "$b" "${m}/etc/pacman.d"
+    pacman-key --gpgdir "$b/gnupg" --init >/dev/null 2>&1 || { mkdir -p "$b/gnupg/private-keys-v1.d"; echo planted > "$b/gnupg/private-keys-v1.d/planted.key"; }
+    gpgconf --homedir "$b/gnupg" --kill all >/dev/null 2>&1
+    echo "[options]" > "$b/pacman.conf"
+    echo raw > "$b/test-image.raw"
+    if [ "${PLANT:-1}" = 1 ]; then
+        pacman-key --gpgdir "${m}/etc/pacman.d/gnupg" --init >/dev/null 2>&1
+        gpgconf --homedir "${m}/etc/pacman.d/gnupg" --kill all >/dev/null 2>&1
+    fi
+    (
+        load_build "$b" "$m" || exit 97
+        RAW_IMAGE="$b/test-image.raw"
+        mountpoint() { [ "${MOUNTED:-0}" = 1 ] && [ "${!#}" = "${MOUNT_DIR}" ]; }
+        fuser() { :; }
+        umount() { :; }
+        losetup() { :; }
+        sleep() { :; }
+        if [ "${RM_FAIL:-0}" = 1 ]; then
+            rm() { case " $* " in *"/etc/pacman.d/gnupg"*) echo "rm: (test) cannot remove" >&2; return 1 ;; esac; command rm "$@"; }
+        fi
+        [ "${VERIFIED:-0}" = 1 ] && TARGET_KEYRING_VERIFIED=1
+        if [ "${VIA_ERROR:-0}" = 1 ]; then
+            trap cleanup EXIT
+            error "a step failed (test)"
+        fi
+        cleanup
+        echo "cleanup returned $?"
+    ) 2>&1
+    echo "subshell exit $?"
+}
+
+t4b() {
+    echo "== T4b what a failed build keeps"
+    if ! has_function cleanup; then fail "T4b build.sh has no cleanup"; return; fi
+    local out b m
+    common() {   # the build keyring and its configuration are gone in every case
+        [ ! -e "$b/gnupg" ] && [ ! -e "$b/pacman.conf" ] && pass "T4b $1: build keyring and its pacman.conf gone" \
+            || fail "T4b $1: build keyring or its pacman.conf left in BUILD_DIR"
+    }
+    says_why() { printf '%s\n' "${out}" | grep -qiE 'raw image.*(keyring|check|mounted)|(keyring|check|mounted).*raw image'; }
+
+    # (a) mounted, a planted keyring, removal works: the keyring goes, the check passes, the raw image is kept
+    b="${WORK}/t4b/a/build"; m="${WORK}/t4b/a/mnt"
+    out="$(MOUNTED=1 t4b_case a)"; printf '%s\n' "${out}" | sed 's/^/  (a) /'
+    [ ! -e "${m}/etc/pacman.d/gnupg" ] && [ -f "$b/test-image.raw" ] \
+        && pass "T4b (a) mounted, removal works: keyring gone, raw image kept" || fail "T4b (a) keyring left or raw image removed"
+    common "(a)"
+
+    # (b) mounted, removal made to fail: the raw image is removed, and the log says why
+    b="${WORK}/t4b/b/build"; m="${WORK}/t4b/b/mnt"
+    out="$(MOUNTED=1 RM_FAIL=1 t4b_case b)"; printf '%s\n' "${out}" | sed 's/^/  (b) /'
+    if [ ! -e "$b/test-image.raw" ] && says_why; then
+        pass "T4b (b) mounted, removal fails: raw image removed, the log says why"
+    else
+        fail "T4b (b) mounted, removal fails: raw image $([ -e "$b/test-image.raw" ] && echo kept || echo 'removed without a reason logged')"
+    fi
+    common "(b)"
+
+    # (c) not mounted, never verified: the raw image is removed
+    b="${WORK}/t4b/c/build"; m="${WORK}/t4b/c/mnt"
+    out="$(MOUNTED=0 t4b_case c)"; printf '%s\n' "${out}" | sed 's/^/  (c) /'
+    if [ ! -e "$b/test-image.raw" ] && says_why; then
+        pass "T4b (c) not mounted, never checked: raw image removed, the log says why"
+    else
+        fail "T4b (c) not mounted, never checked: raw image $([ -e "$b/test-image.raw" ] && echo kept || echo 'removed without a reason logged')"
+    fi
+    common "(c)"
+
+    # (d) verified earlier in the run, then a later failure (the target already unmounted): the raw image is kept
+    b="${WORK}/t4b/d/build"; m="${WORK}/t4b/d/mnt"
+    out="$(MOUNTED=0 VERIFIED=1 PLANT=0 t4b_case d)"; printf '%s\n' "${out}" | sed 's/^/  (d) /'
+    [ -f "$b/test-image.raw" ] && pass "T4b (d) checked earlier in the run, later failure: raw image kept" \
+        || fail "T4b (d) checked earlier in the run: raw image removed"
+    common "(d)"
+
+    # (e) error calls cleanup, then the EXIT trap calls it again: the second call changes nothing, fails on nothing
+    b="${WORK}/t4b/e/build"; m="${WORK}/t4b/e/mnt"
+    out="$(MOUNTED=0 VIA_ERROR=1 t4b_case e)"; printf '%s\n' "${out}" | sed 's/^/  (e) /'
+    local runs errs
+    runs="$(printf '%s\n' "${out}" | grep -c 'Cleaning up\.\.\.')"
+    errs="$(printf '%s\n' "${out}" | grep -E 'ERROR|rm: |cannot|No such' | grep -vc 'a step failed (test)')"
+    if printf '%s\n' "${out}" | grep -q '^subshell exit 1$' && [ "${runs}" = 1 ] && [ "${errs}" = 0 ] && [ ! -e "$b" ]; then
+        pass "T4b (e) error then the EXIT trap: cleanup works once, the second call does nothing, exit status 1"
+    else
+        fail "T4b (e) error then the EXIT trap: cleanup ran ${runs} times, ${errs} further errors, build dir $([ -e "$b" ] && echo left || echo gone)"
+    fi
+    [ ! -e "$b/gnupg" ] && pass "T4b (e): build keyring gone" || fail "T4b (e): build keyring left"
+}
+
+# --- T3b: the build's own order -----------------------------------------------------------------------------
+T3B_STEPS="setup_build_keyring create_image setup_loop create_partitions format_filesystems mount_filesystems install_base_system configure_system setup_first_boot_keyring install_bootloader configure_cloud_init optimize_image remove_target_keyring check_target_keyring_absent finalize_image"
+
+# Run main from a copy of build.sh with every step function, the required commands, trap, cleanup and error
+# replaced by recorders. Prints the record, one call per line.
+t3b_record() {
+    local file="$1" rec="$2"
+    : > "${rec}"
+    (
+        # shellcheck source=/dev/null
+        source "${file}" || exit 97
+        set +e +u +o pipefail
+        rmdir "${BUILD_DIR}" 2>/dev/null
+        export T3B_REC="${rec}"
+        local fn cmds
+        for fn in ${T3B_STEPS} cleanup error; do
+            eval "${fn}() { echo ${fn} >> \"\${T3B_REC}\"; }"
+        done
+        # Every command main checks for, as main lists them, and the commands the steps would run
+        cmds="$(sed -n 's/^[[:space:]]*for cmd in \(.*\); do$/\1/p' "${file}" | head -n 1)"
+        for fn in ${cmds} pacstrap arch-chroot pacman mount umount losetup mountpoint fuser sync qemu-img; do
+            eval "${fn}() { echo \"cmd:${fn} \$*\" >> \"\${T3B_REC}\"; }"
+        done
+        trap() { echo "trap $*" >> "${T3B_REC}"; }
+        log() { :; }
+        main
+        echo "main returned $?" >> "${T3B_REC}"
+    ) >/dev/null 2>&1
+}
+
+# Check a record: prints each problem, returns 1 if any
+t3b_check() {
+    local rec="$1" bad=0 s i
+    declare -A at=()
+    i=0
+    while IFS= read -r s; do
+        i=$((i + 1))
+        case "$s" in
+            "trap "*) [ -n "${at[trap]:-}" ] || at[trap]=$i; case " $s " in *" cleanup "*EXIT*) at[trap_ok]=1 ;; esac ;;
+            cmd:*) at["${s%% *}"]=$i ;;
+            *) [ -n "${at[$s]:-}" ] && at["dup_$s"]=1; at[$s]=$i ;;
+        esac
+    done < "${rec}"
+    for s in ${T3B_STEPS}; do
+        [ -n "${at[$s]:-}" ] || { echo "main never calls ${s}"; bad=1; }
+    done
+    [ -n "${at[trap_ok]:-}" ] || { echo "main sets no EXIT trap calling cleanup"; bad=1; }
+    [ -n "${at[trap]:-}" ] && [ -n "${at[setup_build_keyring]:-}" ] && [ "${at[trap]}" -lt "${at[setup_build_keyring]}" ] \
+        || { echo "the trap is not set before the first step"; bad=1; }
+    order() {
+        [ -n "${at[$1]:-}" ] && [ -n "${at[$2]:-}" ] || return 0
+        [ "${at[$1]}" -lt "${at[$2]}" ] || { echo "${1} does not come before ${2}"; bad=1; }
+    }
+    order install_base_system setup_first_boot_keyring
+    order optimize_image remove_target_keyring
+    order remove_target_keyring check_target_keyring_absent
+    order check_target_keyring_absent finalize_image
+    # Nothing that runs pacman in the target after optimize_image
+    for s in install_base_system configure_system setup_first_boot_keyring install_bootloader configure_cloud_init cmd:pacstrap cmd:arch-chroot cmd:pacman; do
+        [ -n "${at[$s]:-}" ] && [ -n "${at[optimize_image]:-}" ] && [ "${at[$s]}" -gt "${at[optimize_image]}" ] \
+            && { echo "${s} runs after optimize_image"; bad=1; }
+    done
+    [ -z "${at[error]:-}" ] || { echo "main called error"; bad=1; }
+    grep -q '^main returned 0$' "${rec}" || { echo "main did not return 0"; bad=1; }
+    return "${bad}"
+}
+
+t3b() {
+    echo "== T3b the build's own order (main, with every step recorded)"
+    local d="${WORK}/t3b" out call mutant
+    mkdir -p "$d"
+    t3b_record "${BUILD_SH}" "$d/main.rec"
+    echo "  recorded: $(grep -v '^cmd:' "$d/main.rec" | tr '\n' ' ')"
+    if out="$(t3b_check "$d/main.rec")"; then
+        pass "T3b main: every step, in order; the trap first; nothing runs pacman in the target after optimize_image"
+    else
+        printf '%s\n' "${out}" | sed 's/^/    /'
+        fail "T3b main: the recorded order is wrong"
+    fi
+    # Positive controls: each call removed from main makes the test fail, naming the call
+    for call in setup_first_boot_keyring remove_target_keyring check_target_keyring_absent; do
+        mutant="$d/build-without-${call}.sh"
+        awk -v c="${call}" '
+            /^main\(\) \{/ { inmain = 1 }
+            inmain && $0 ~ "^[[:space:]]+" c "([[:space:]]|$)" { next }
+            inmain && /^\}/ { inmain = 0 }
+            { print }' "${BUILD_SH}" > "${mutant}"
+        if [ "$(cksum < "${mutant}")" = "$(cksum < "${BUILD_SH}")" ]; then
+            fail "T3b positive control: no call to ${call} found in main to remove"
+            continue
+        fi
+        t3b_record "${mutant}" "$d/without-${call}.rec"
+        if out="$(t3b_check "$d/without-${call}.rec")"; then
+            fail "T3b positive control: main without ${call} passes"
+        elif printf '%s\n' "${out}" | grep -q "main never calls ${call}"; then
+            pass "T3b positive control: main without ${call} fails: $(printf '%s\n' "${out}" | grep "${call}" | head -n 1)"
+        else
+            fail "T3b positive control: main without ${call} fails, but not naming it: ${out}"
+        fi
+    done
 }
 
 # --- T5: the script as a whole ------------------------------------------------------------------------------
@@ -473,9 +1002,14 @@ t5() {
 }
 
 t1
+t1b
+t1c
 t2
+t2b
 t3
+t3b
 t4
+t4b
 t5
 echo "== ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
 [ "${FAIL}" -eq 0 ]
