@@ -11,6 +11,7 @@
 # - sfdisk (util-linux package)
 # - truncate (coreutils package)
 # - curl, pacman-key, pacman-conf (curl and pacman packages)
+# - gpgconf (gnupg package), shred (coreutils package)
 
 set -euo pipefail
 
@@ -33,6 +34,14 @@ UTILITY_PACKAGES="sudo vim"
 ALARM_KEY_FPR="68B3537F39A313B3E574D06777193F152BDBE6A6"
 ALARM_KEY_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/ae2857c9688a4bf41b0e26358aeb3ee096baee66/core/archlinuxarm-keyring/archlinuxarm.gpg"
 
+# Signature policy for every package pacstrap installs: signed, by a key the build keyring trusts. Database
+# signatures stay optional: Arch Linux ARM does not sign its repository databases, and its packaged pacman.conf
+# says "SigLevel = Required DatabaseOptional".
+BUILD_SIGLEVEL="PackageRequired PackageTrustedOnly DatabaseOptional DatabaseTrustedOnly"
+
+# First-boot keyring unit (see write_keyring_init_unit)
+KEYRING_INIT_UNIT="pacman-keyring-init.service"
+
 # Functions
 log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*"
@@ -51,6 +60,8 @@ cleanup() {
     if mountpoint -q "${MOUNT_DIR}" 2>/dev/null; then
         fuser -km "${MOUNT_DIR}" 2>/dev/null || true
         sleep 1
+        # A raw image kept after a failure must not hold a keyring either
+        remove_target_keyring || true
     fi
 
     # Sync before unmounting
@@ -67,11 +78,63 @@ cleanup() {
         losetup -d "${LOOP_DEV}" 2>/dev/null || true
     fi
 
+    # The build keyring and its configuration go whether or not the raw image is kept
+    remove_build_keyring
+
     # Don't delete BUILD_DIR if it contains RAW_IMAGE that finalize_image() needs
     # Only clean up if finalize_image() hasn't run yet or has already cleaned up
     if [ ! -f "${RAW_IMAGE:-/nonexistent}" ]; then
         rm -rf "${BUILD_DIR}"
     fi
+}
+
+# The private build keyring holds a secret key made for this build alone; it never outlives the build
+remove_build_keyring() {
+    local gpg_dir="${BUILD_DIR:?}/gnupg"
+    if [ -d "${gpg_dir}" ]; then
+        gpgconf --homedir "${gpg_dir}" --kill all 2>/dev/null || true
+        rm -rf "${gpg_dir}"
+    fi
+    rm -f "${BUILD_DIR:?}/pacman.conf" "${BUILD_DIR:?}/archlinuxarm.gpg"
+}
+
+# Write pacstrap's configuration: the host's, with the build keyring in place of the host's and the signature
+# policy set, not inherited. Every SigLevel line goes, in [options] and in each repository.
+write_build_pacman_conf() {
+    local host_conf="$1" gpg_dir="$2" out="$3"
+    sed -e '/^[[:space:]]*GPGDir[[:space:]]*=/d' \
+        -e '/^[[:space:]]*SigLevel[[:space:]]*=/d' \
+        -e "s|^\\[options\\].*|&\nGPGDir = ${gpg_dir}\nSigLevel = ${BUILD_SIGLEVEL}|" \
+        "${host_conf}" > "${out}"
+}
+
+# True if a package signature policy, as pacman-conf prints it, requires trusted signatures
+package_siglevel_ok() {
+    case " $1 " in *" PackageRequired "*) ;; *) return 1 ;; esac
+    case " $1 " in *" PackageTrustedOnly "*) ;; *) return 1 ;; esac
+    case " $1 " in *" PackageNever "*|*" PackageOptional "*|*" PackageTrustAll "*) return 1 ;; esac
+    return 0
+}
+
+# Read the signature policy back as pacman will use it, and fail the build if any repository would accept an
+# unsigned package or one signed by an untrusted key. A repository that sets no package policy of its own uses
+# the global one. An included file can still set one, so this reads the result rather than the file.
+check_build_siglevel() {
+    local conf="$1" out global repos repo own policy
+    out="$(pacman-conf -c "${conf}" SigLevel)" || error "Could not read the signature policy from ${conf}"
+    global="$(printf '%s\n' "${out}" | grep '^Package' | tr '\n' ' ' || true)"
+    package_siglevel_ok "${global}" \
+        || error "The build's global signature policy does not require trusted package signatures: ${global:-none}"
+    repos="$(pacman-conf -c "${conf}" --repo-list)" || error "Could not list the repositories in ${conf}"
+    [ -n "${repos}" ] || error "No repositories in ${conf}"
+    for repo in ${repos}; do
+        out="$(pacman-conf -c "${conf}" -r "${repo}" SigLevel)" || error "Could not read the signature policy of [${repo}]"
+        own="$(printf '%s\n' "${out}" | grep '^Package' | tr '\n' ' ' || true)"
+        policy="${own:-${global}}"
+        package_siglevel_ok "${policy}" \
+            || error "Repository [${repo}] does not require trusted package signatures: ${policy}"
+    done
+    log "Signature policy read back: trusted package signatures required in $(echo "${repos}" | wc -w) repositories"
 }
 
 setup_build_keyring() {
@@ -94,12 +157,12 @@ setup_build_keyring() {
     pacman-key --gpgdir "${gpg_dir}" --lsign-key "${ALARM_KEY_FPR}" \
         || error "Could not trust signing key ${ALARM_KEY_FPR}"
 
-    # The host's pacman configuration, with this keyring in place of the host's
+    # The host's pacman configuration, with this keyring in place of the host's and the signature policy set
     PACMAN_CONF="${BUILD_DIR}/pacman.conf"
-    sed -e '/^[[:space:]]*GPGDir[[:space:]]*=/d' -e "s|^\\[options\\].*|&\nGPGDir = ${gpg_dir}|" \
-        /etc/pacman.conf > "${PACMAN_CONF}"
+    write_build_pacman_conf /etc/pacman.conf "${gpg_dir}" "${PACMAN_CONF}"
     [ "$(pacman-conf -c "${PACMAN_CONF}" GPGDir)" = "${gpg_dir}" ] \
         || error "Could not point pacman at the build keyring"
+    check_build_siglevel "${PACMAN_CONF}"
 }
 
 create_image() {
@@ -198,12 +261,92 @@ mount_filesystems() {
 
 install_base_system() {
     log "Installing base system with pacstrap (this may take 5-10 minutes)..."
-    pacstrap -C "${PACMAN_CONF}" -K "${MOUNT_DIR}" \
+    # Signatures are checked against the build keyring that PACMAN_CONF names. -G: the image gets no keyring.
+    # With neither -G nor -K, pacstrap copies the host's /etc/pacman.d/gnupg, its secret key included, into the
+    # image; -K would make a keyring in the image at build time, with a secret key the same in every copy.
+    # Each VM makes its own keyring at first boot instead (write_keyring_init_unit).
+    pacstrap -C "${PACMAN_CONF}" -G "${MOUNT_DIR}" \
         ${BASE_PACKAGES} \
         ${CLOUD_PACKAGES} \
         ${BOOT_PACKAGES} \
         ${NETWORK_PACKAGES} \
         ${UTILITY_PACKAGES}
+}
+
+# Write the unit that makes the VM's own pacman keyring at its first boot, under root, and enable it
+write_keyring_init_unit() {
+    local root="$1"
+    mkdir -p "${root}/etc/systemd/system/multi-user.target.wants"
+    cat > "${root}/etc/systemd/system/${KEYRING_INIT_UNIT}" << 'UNIT_EOF'
+[Unit]
+Description=Initialize the pacman keyring on first boot
+Documentation=man:pacman-key(8)
+# The image ships no keyring, so each VM makes its own, with its own master key. The keyring is made under a
+# temporary name and renamed into place only when complete: this condition holds until a first boot has
+# finished it, and a later boot never replaces a keyring the VM has.
+ConditionPathExists=!/etc/pacman.d/gnupg
+# The keyring is written under /etc and populated from /usr/share/pacman/keyrings: both must be mounted.
+After=local-fs.target
+# archlinux-keyring-wkd-sync refreshes the keys of an existing keyring. Its timer is Persistent=true, so on a VM
+# made from an older image it is overdue and starts at boot; it must find a complete keyring.
+Before=archlinux-keyring-wkd-sync.service
+# cloud-init's config and final stages can run pacman (packages, package_update_upgrade_install, runcmd). They
+# run when these units start, also where cloud-init-main.service hosts the stages.
+Before=cloud-config.service cloud-final.service
+# A first login finds pacman ready.
+Before=sshd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# What an interrupted first boot left behind
+ExecStartPre=/usr/bin/rm -rf /etc/pacman.d/gnupg.firstboot
+ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --init
+# Naming no keyring, --populate loads every keyring under /usr/share/pacman/keyrings, and fails if there is none
+ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --populate
+# Stop the gpg-agent the two steps started before the directory is renamed
+ExecStart=/usr/bin/gpgconf --homedir /etc/pacman.d/gnupg.firstboot --kill all
+ExecStart=/usr/bin/sync --file-system /etc/pacman.d/gnupg.firstboot
+ExecStart=/usr/bin/mv --no-target-directory /etc/pacman.d/gnupg.firstboot /etc/pacman.d/gnupg
+ExecStart=/usr/bin/sync --file-system /etc/pacman.d
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+    ln -sf "/etc/systemd/system/${KEYRING_INIT_UNIT}" \
+        "${root}/etc/systemd/system/multi-user.target.wants/${KEYRING_INIT_UNIT}"
+}
+
+setup_first_boot_keyring() {
+    log "Setting up the first-boot pacman keyring..."
+    # Without a keyring to populate from, every first boot would fail
+    compgen -G "${MOUNT_DIR}/usr/share/pacman/keyrings/*.gpg" > /dev/null \
+        || error "The image has no pacman keyrings under /usr/share/pacman/keyrings"
+    write_keyring_init_unit "${MOUNT_DIR}"
+}
+
+# Remove any pacman keyring from the image. With pacstrap -G none should be there; this makes sure.
+remove_target_keyring() {
+    local dir="${MOUNT_DIR}/etc/pacman.d/gnupg"
+    if [ -e "${dir}" ] || [ -L "${dir}" ]; then
+        log "Removing a pacman keyring from the image (each VM makes its own at first boot)..."
+        gpgconf --homedir "${dir}" --kill all 2>/dev/null || true
+        # Overwrite the files before removing them
+        find "${dir}" -type f -exec shred --remove -- {} + 2>/dev/null || true
+        rm -rf "${dir}"
+    fi
+}
+
+# Fail the build if the image holds a pacman keyring or any secret key under /etc/pacman.d
+check_target_keyring_absent() {
+    local dir="${MOUNT_DIR}/etc/pacman.d" found
+    if [ -e "${dir}/gnupg" ] || [ -L "${dir}/gnupg" ]; then
+        error "The image still holds a pacman keyring: ${dir}/gnupg"
+    fi
+    found="$( { find "${dir}" \( -name 'private-keys-v1.d' -o -name 'secring.gpg' \) -print 2>/dev/null
+                grep -rlaE 'private-key|PRIVATE KEY' "${dir}" 2>/dev/null; } | sort -u | tr '\n' ' ' || true)"
+    [ -z "${found}" ] || error "The image holds secret key material under /etc/pacman.d: ${found}"
+    log "No pacman keyring or secret key in the image"
 }
 
 configure_system() {
@@ -408,7 +551,8 @@ finalize_image() {
     log "Cleaning up raw image..."
     rm -f "${RAW_IMAGE}"
 
-    # Clean up build directory
+    # Clean up build directory, the build keyring first
+    remove_build_keyring
     rm -rf "${BUILD_DIR}"
 
     log "Conversion complete"
@@ -421,7 +565,7 @@ main() {
     fi
 
     # Check for required tools
-    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf; do
+    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf gpgconf shred; do
         if ! command -v "$cmd" &> /dev/null; then
             error "Required command not found: $cmd"
         fi
@@ -440,9 +584,13 @@ main() {
     mount_filesystems
     install_base_system
     configure_system
+    setup_first_boot_keyring
     install_bootloader
     configure_cloud_init
     optimize_image
+    # After the last step that runs pacman in the image
+    remove_target_keyring
+    check_target_keyring_absent
     finalize_image
 
     log "Build complete: ${OUTPUT_DIR}/${IMAGE_NAME}.qcow2"
@@ -454,4 +602,7 @@ main() {
     log "To create raw format: qemu-img convert -f qcow2 -O raw ${OUTPUT_DIR}/${IMAGE_NAME}.qcow2 ${OUTPUT_DIR}/${IMAGE_NAME}.raw"
 }
 
-main "$@"
+# Run only when executed, not when sourced (the tests source this file)
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

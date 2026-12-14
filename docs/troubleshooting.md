@@ -58,6 +58,8 @@ Use `-bios /usr/share/AAVMF/AAVMF_CODE.fd` or equivalent.
 
 ### GPG key errors
 
+The image makes its own pacman keyring at first boot; if pacman reports a missing keyring, check `systemctl status pacman-keyring-init`.
+
 ```bash
 sudo pacman -Sy archlinux-keyring
 sudo pacman -Syu

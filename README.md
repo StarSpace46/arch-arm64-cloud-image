@@ -249,6 +249,14 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) for common issues.
 ```bash
 sudo pacman -Sy archlinux-keyring && sudo pacman -Syu
 ```
+The image makes its own pacman keyring at first boot; if pacman reports a missing keyring, check `systemctl status pacman-keyring-init`.
+
+**VMs made from images published before the first-boot keyring:** those images carry a pacman keyring made when the image was built, so every VM made from one has the same keyring master key, secret part included. Give such a VM a keyring of its own:
+```bash
+sudo rm -rf /etc/pacman.d/gnupg
+sudo pacman-key --init
+sudo pacman-key --populate
+```
 
 ## Building Your Own
 
