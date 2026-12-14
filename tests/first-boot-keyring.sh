@@ -7,7 +7,9 @@
 # master key works is repaired, not replaced (T1d); every file under the image's /etc/pacman.d accounted for by
 # its package or the host's mirror list (T2c); the build's and the host's secret keys searched for over the whole
 # image (T2d); the build keyring kept outside the image (T5c); and a failed build fails closed on its raw image
-# (T4c). T6, the unit and its consumers under a booting systemd, is tests/first-boot-keyring-boot.sh, run from the
+# (T4c). Then: every key the shipped keyring files hold is in the keyring, and none is disabled unless its keyring
+# revokes it (T1e); the host key's secret export searched for as the build key's is (T2e); and cleanup finishes
+# even when its own output cannot be written (T4d). T6, the unit and its consumers under a booting systemd, is tests/first-boot-keyring-boot.sh, run from the
 # host that runs the containers.
 #
 # Run as root in a disposable Arch Linux userland, for example a container started with --privileged:
@@ -1213,6 +1215,126 @@ t1d() {
     kill_agent "${ref}"
 }
 
+# --- T1e: every key the shipped keyrings hold is in the keyring, and none is disabled unless revoked -----------
+# The primary keys of every shipped keyring file, as "<fpr> <validity in the shipped file> <name>" (name: the
+# keyring's path without .gpg), read with gpg --show-keys in a scratch home
+shipped_keys() {
+    local home="$1" k
+    for k in /usr/share/pacman/keyrings/*.gpg; do
+        gpg --homedir "${home}" --batch --no-permission-warning --with-colons --show-keys "$k" 2>/dev/null \
+            | awk -F: -v n="${k%.gpg}" '/^pub:/ { v = $2; want = 1; next } want && /^fpr:/ { print $10, v, n; want = 0 }'
+    done
+}
+
+# A packager's key: a shipped primary key that no -trusted or -revoked file names and that its shipped file does
+# not carry as expired or revoked. Prints its fingerprint.
+packager_key() {
+    local fpr v name
+    while read -r fpr v name; do
+        case "$v" in e|r) continue ;; esac
+        grep -qis "^${fpr}" "${name}-trusted" "${name}-revoked" && continue
+        echo "${fpr}"
+        return 0
+    done < <(shipped_keys "$1")
+    return 1
+}
+
+# "x" followed by field 12 of a key's pub record in a keyring (empty when the key is not there)
+key_flags() {
+    gpg --homedir "$1" --batch --no-permission-warning --with-colons --list-keys "$2" 2>/dev/null \
+        | awk -F: '/^pub:/ { print "x" $12; exit }'
+}
+
+t1e() {
+    echo "== T1e every shipped key is in the keyring, and none is disabled unless its keyring revokes it"
+    if ! have pacman-key || ! have gpg; then skip "T1e needs pacman-key and gpg"; return; fi
+    if ! has_function write_keyring_init_unit; then fail "T1e build.sh has no write_keyring_init_unit"; return; fi
+    local base="${WORK}/t1e" r unit g rc fpr pk nrev line
+    mkdir -p "${base}/show"
+    chmod 700 "${base}/show"
+    newroot() {
+        r="${base}/$1"
+        g="${r}/etc/pacman.d/gnupg"
+        mkdir -p "${r}/etc/pacman.d"
+        ( load_build "${base}/build" "${base}/mnt" && write_keyring_init_unit "$r" ) || return 1
+        unit="${r}/etc/systemd/system/${UNIT_NAME}"
+    }
+    kill_agent() { gpgconf --homedir "$1" --kill all >/dev/null 2>&1; }
+    mk_complete() { pacman-key --gpgdir "$1" --init >/dev/null 2>&1 && pacman-key --gpgdir "$1" --populate >/dev/null 2>&1; kill_agent "$1"; }
+    aside() { compgen -G "${r}/etc/pacman.d/gnupg.incomplete-*" >/dev/null; }
+    pk="$(packager_key "${base}/show")"
+    kill_agent "${base}/show"
+    if [ -z "${pk}" ]; then fail "T1e no shipped key outside the -trusted and -revoked files to test with"; return; fi
+    echo "  packager's key used (in no -trusted or -revoked file): ${pk}"
+
+    # (1) Negative control: --init and --populate, complete; every revoked key it holds is disabled
+    newroot complete || { fail "T1e could not write the unit"; return; }
+    mk_complete "$g"; fpr="$(master_fpr "$g")"
+    nrev=0
+    while read -r line; do
+        case "$(key_flags "$g" "${line}")" in x*D*) nrev=$((nrev + 1)) ;; esac
+    done < <(grep -hv '^#' /usr/share/pacman/keyrings/*-revoked 2>/dev/null | cut -d: -f1)
+    # Validity (field 2 of pub, after --check-trustdb) of each shipped key its shipped file does not carry as
+    # expired or revoked, counted by value; nothing here requires any value of it
+    gpg --homedir "$g" --batch --no-permission-warning --check-trustdb >/dev/null 2>&1
+    echo "  validity after --populate of the shipped keys not expired or revoked in their file: $(
+        while read -r line _ _; do
+            gpg --homedir "$g" --batch --no-permission-warning --with-colons --list-keys "${line}" 2>/dev/null | awk -F: '/^pub:/ { print $2; exit }'
+        done < <(shipped_keys "${base}/show" | awk '$2 != "e" && $2 != "r"') | sort | uniq -c | awk '{ printf "%s=%s ", $2, $1 }')"
+    kill_agent "${base}/show"; kill_agent "$g"
+    run_unit_commands "$r" "$unit" >"${base}/complete.out" 2>&1; rc=$?
+    [ "$rc" = 3 ] && [ "$(master_fpr "$g")" = "${fpr}" ] && ! aside \
+        && pass "T1e negative control: --init and --populate, complete: the unit is skipped, master key unchanged" \
+        || { tail -n 5 "${base}/complete.out" | sed 's/^/  /'; fail "T1e negative control: rc=${rc}, not skipped unchanged"; }
+    [ "${nrev}" -gt 0 ] && [ "$rc" = 3 ] \
+        && pass "T1e revoked keys present and disabled (${nrev}, as --populate leaves them): complete" \
+        || fail "T1e revoked keys present and disabled: ${nrev} disabled, rc=${rc}"
+
+    # (2) One packager's key deleted: not complete; populated in place, the same master key, then complete
+    newroot deleted || { fail "T1e could not write the unit"; return; }
+    mk_complete "$g"; fpr="$(master_fpr "$g")"
+    gpg --homedir "$g" --batch --yes --no-permission-warning --delete-keys "${pk}" >/dev/null 2>&1; kill_agent "$g"
+    if [ -n "$(key_flags "$g" "${pk}")" ]; then
+        fail "T1e one packager's key deleted: could not delete ${pk}"
+    else
+        # Positive control: the trusted and revoked keys (round 2's test) still all check out on this keyring
+        check_populated "$g" >/dev/null && pass "T1e positive control: with ${pk} deleted, every trusted key is valid and every revoked key disabled (round 2's criteria hold)" \
+            || fail "T1e positive control: deleting ${pk} broke a trusted or revoked key's state"
+        unit_would_run "$r" "$unit" && pass "T1e one packager's key deleted: not complete, the unit would run" \
+            || fail "T1e one packager's key deleted: called complete, the unit would be skipped"
+        run_unit_commands "$r" "$unit" >"${base}/deleted.out" 2>&1; rc=$?
+        grep -iE 'in place|aside|new keyring' "${base}/deleted.out" | sed 's/^/  /'
+        if [ "$rc" = 0 ] && [ "$(master_fpr "$g")" = "${fpr}" ] && ! aside && [ -n "$(key_flags "$g" "${pk}")" ] \
+            && ! unit_would_run "$r" "$unit"; then
+            pass "T1e one packager's key deleted: populated in place (same master key, nothing moved aside), the key back, then complete"
+        else
+            tail -n 6 "${base}/deleted.out" | sed 's/^/  /'
+            fail "T1e one packager's key deleted: rc=${rc}, master $(master_fpr "$g") (was ${fpr}), key $(key_flags "$g" "${pk}"), aside: $(aside && echo yes || echo no)"
+        fi
+    fi
+
+    # (3) One packager's key disabled by hand (not in any -revoked file): --populate does not enable it, so setup
+    # fails and the keyring stays where it is
+    newroot disabled || { fail "T1e could not write the unit"; return; }
+    mk_complete "$g"; fpr="$(master_fpr "$g")"
+    printf 'disable\nquit\n' | LANG=C gpg --homedir "$g" --batch --no-permission-warning --command-fd 0 --edit-key "${pk}" >/dev/null 2>&1
+    kill_agent "$g"
+    case "$(key_flags "$g" "${pk}")" in
+        x*D*)
+            unit_would_run "$r" "$unit" && pass "T1e one packager's key disabled: not complete, the unit would run" \
+                || fail "T1e one packager's key disabled: called complete, the unit would be skipped"
+            run_unit_commands "$r" "$unit" >"${base}/disabled.out" 2>&1; rc=$?
+            grep -iE 'in place|aside|new keyring|not complete' "${base}/disabled.out" | sed 's/^/  /'
+            if [ "$rc" = 1 ] && [ "$(master_fpr "$g")" = "${fpr}" ] && ! aside && [ -d "$g" ] && unit_would_run "$r" "$unit"; then
+                pass "T1e one packager's key disabled: setup fails, the keyring and its master key stay (not moved aside), still not complete"
+            else
+                fail "T1e one packager's key disabled: rc=${rc}, master $(master_fpr "$g") (was ${fpr}), aside: $(aside && echo yes || echo no)"
+            fi
+            ;;
+        *) fail "T1e one packager's key disabled: could not disable ${pk}" ;;
+    esac
+}
+
 # --- T2c: every file under /etc/pacman.d accounted for -------------------------------------------------------
 t2c() {
     echo "== T2c provenance: every file under the image's /etc/pacman.d accounted for"
@@ -1363,6 +1485,131 @@ t2d() {
     newtarget; path="${m}/root/.gnupg/private-keys-v1.d"; mkdir -p "${path}"
     expect_fail "a private-keys-v1.d directory under /root/.gnupg" "${path}"
     rm -f "${exp}"
+}
+
+# --- T2e: the host key's export, searched for as the build key's is ------------------------------------------
+# A sorted listing of every entry under a directory: type, mode and path, then the sha256 of every regular file
+dir_listing() {
+    ( cd "$1" && find . -printf '%y %m %p\n' | LC_ALL=C sort && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 -r sha256sum -- )
+}
+
+t2e() {
+    echo "== T2e the host key's secret export, raw, base64 and armored, over the whole image"
+    if ! have pacman-key || ! have gpg; then skip "T2e needs pacman-key and gpg"; return; fi
+    if ! has_function prepare_known_key_search || ! has_function scan_target_known_keys; then
+        fail "T2e build.sh has no prepare_known_key_search / scan_target_known_keys"
+        return
+    fi
+    local base="${WORK}/t2e" b="${WORK}/t2e/build" hostg="${WORK}/t2e/host-gnupg" n=0 m path out rc w a
+    local hx="${WORK}/t2e/host-x" before after
+    mkdir -p "${base}" "${hx}"
+    chmod 700 "${hx}"
+    # A build keyring as setup_build_keyring makes it, offline, and a host keyring made with pacman-key --init
+    pacman-key --gpgdir "$b/gnupg" --init >/dev/null 2>&1
+    pacman-key --gpgdir "${hostg}" --init >/dev/null 2>&1
+    gpgconf --homedir "$b/gnupg" --kill all >/dev/null 2>&1
+    gpgconf --homedir "${hostg}" --kill all >/dev/null 2>&1
+    before="$(dir_listing "${hostg}")"
+    out="$( ( load_build "$b" "${base}/unused" && HOST_GNUPG="${hostg}" && prepare_known_key_search ) 2>&1 )"; rc=$?
+    printf '%s\n' "${out}" | sed 's/^/    /'
+    after="$(dir_listing "${hostg}")"
+    [ "$rc" = 0 ] && [ -s "$b/known-keys/windows" ] \
+        && pass "T2e the search is prepared with a host keyring: $(wc -l < "$b/known-keys/windows") windows" \
+        || { fail "T2e could not prepare the search with a host keyring (rc=${rc})"; return; }
+    if [ "${before}" = "${after}" ] && [ -z "$(find "${hostg}" -type s)" ]; then
+        pass "T2e the host keyring is unchanged by the preparation ($(printf '%s\n' "${before}" | grep -c .) lines of type, mode and sha256 compared), no agent socket in it"
+    else
+        diff <(printf '%s\n' "${before}") <(printf '%s\n' "${after}") 2>/dev/null | head -n 5 | sed 's/^/    /'
+        fail "T2e the preparation changed the host keyring, or left a socket in it"
+    fi
+    if [ -n "$(find "$b" -path '*known-keys*' -name '*gnupg*' 2>/dev/null)" ]; then
+        fail "T2e the copy of the host keyring is still under the build directory after the preparation"
+    else
+        pass "T2e the copy of the host keyring is gone once its export is written"
+    fi
+
+    # The host key's exports to plant, made from a copy of the host keyring (the test writes nothing into it)
+    cp -R "${hostg}/." "${hx}/"
+    find "${hx}" -type s -delete
+    ( umask 077
+      gpg --homedir "${hx}" --batch --no-permission-warning --pinentry-mode loopback --passphrase '' --export-secret-keys > "${base}/hexp" 2>/dev/null
+      gpg --homedir "${hx}" --batch --no-permission-warning --pinentry-mode loopback --passphrase '' --armor --export-secret-keys > "${base}/hexp.asc" 2>/dev/null )
+    gpgconf --homedir "${hx}" --kill all >/dev/null 2>&1
+    [ -s "${base}/hexp" ] && [ -s "${base}/hexp.asc" ] || { fail "T2e could not export the host key for the test"; return; }
+
+    newtarget() {
+        n=$((n + 1))
+        m="${base}/mnt${n}"
+        mkdir -p "${m}/usr/share/doc/t2e" "${m}/etc"
+        cp -a /usr/share/pacman/keyrings "${m}/usr/share/doc/t2e/"
+        find /etc/pacman.d -mindepth 1 -maxdepth 1 ! -name gnupg -exec cp -a {} "${m}/etc/" \;
+        # The public exports are not secret: the clean root carries the build key's and the host key's
+        gpg --homedir "$b/gnupg" --batch --no-permission-warning --export > "${m}/usr/share/doc/t2e/build-public.gpg" 2>/dev/null
+        gpg --homedir "${hx}" --batch --no-permission-warning --export > "${m}/usr/share/doc/t2e/host-public.gpg" 2>/dev/null
+        gpg --homedir "${hx}" --batch --no-permission-warning --armor --export > "${m}/usr/share/doc/t2e/host-public.asc" 2>/dev/null
+        gpgconf --homedir "${hx}" --kill all >/dev/null 2>&1
+    }
+    run_scan() { ( load_build "$b" "$m" && HOST_GNUPG="${hostg}" && scan_target_known_keys ) 2>&1; }
+    expect_fail() {
+        local what="$1" path="$2"
+        out="$(run_scan)"; rc=$?
+        printf '%s\n' "${out}" | head -n 2 | sed "s|${m}||; s/^/    /"
+        if [ "$rc" -ne 0 ] && printf '%s\n' "${out}" | grep -qF "${path}"; then
+            pass "T2e ${what}: the search fails, naming ${path#"${m}"}"
+        else
+            fail "T2e ${what}: the search did not fail naming ${path#"${m}"} (rc=${rc})"
+        fi
+    }
+    newtarget
+    out="$(run_scan)"; rc=$?
+    [ "$rc" = 0 ] && pass "T2e negative control: a clean root with the host key's public export (binary and armored) passes" \
+        || { printf '%s\n' "${out}" | head -n 3 | sed 's/^/    /'; fail "T2e negative control: a clean root fails (rc=${rc})"; }
+    newtarget; path="${m}/usr/share/doc/t2e/blob"; cp "${base}/hexp" "${path}"
+    expect_fail "the host key's raw export, under an unrelated name" "${path}"
+    for w in 64 76; do
+        for a in 1 2 3; do
+            newtarget; path="${m}/usr/share/doc/t2e/notes-w${w}-p${a}.txt"
+            { head -c "$a" /dev/zero | tr '\0' 'x'; cat "${base}/hexp"; } | base64 -w "$w" > "${path}"
+            expect_fail "the host key's export in base64, wrapped at ${w}, after a ${a}-byte prefix" "${path}"
+        done
+    done
+    newtarget; path="${m}/usr/share/doc/t2e/notes.asc"; cp "${base}/hexp.asc" "${path}"
+    expect_fail "the host key's export, ASCII-armored" "${path}"
+
+    # The build directory after remove_build_keyring: nothing of the export or the copy
+    ( load_build "$b" "${base}/unused" && remove_build_keyring ) >/dev/null 2>&1
+    if [ ! -e "$b/known-keys" ] && [ -z "$(find "$b" -mindepth 1 2>/dev/null)" ]; then
+        pass "T2e after remove_build_keyring nothing of the exports or the copy is under the build directory"
+    else
+        fail "T2e after remove_build_keyring the build directory holds: $(find "$b" -mindepth 1 -printf '%P ' 2>/dev/null)"
+    fi
+
+    # No host keyring: the preparation says so and passes. Positive control: the host key's raw export then passes
+    # the search (only the host export's own windows find it)
+    local b2="${base}/build-nohost"
+    pacman-key --gpgdir "${b2}/gnupg" --init >/dev/null 2>&1
+    gpgconf --homedir "${b2}/gnupg" --kill all >/dev/null 2>&1
+    out="$( ( load_build "${b2}" "${base}/unused" && HOST_GNUPG="${base}/no-host-keyring" && prepare_known_key_search ) 2>&1 )"; rc=$?
+    printf '%s\n' "${out}" | sed 's/^/    /'
+    [ "$rc" = 0 ] && printf '%s\n' "${out}" | grep -qi 'host has no keyring' \
+        && pass "T2e no host keyring: the preparation says so and passes" || fail "T2e no host keyring: rc=${rc}, or nothing said"
+    newtarget; path="${m}/usr/share/doc/t2e/blob"; cp "${base}/hexp" "${path}"
+    out="$( ( load_build "${b2}" "$m" && HOST_GNUPG="${base}/no-host-keyring" && scan_target_known_keys ) 2>&1 )"; rc=$?
+    [ "$rc" = 0 ] && pass "T2e positive control: without the host keyring's export in the search, its raw export passes" \
+        || fail "T2e positive control: the host key's raw export was found without the host keyring (rc=${rc})"
+
+    # A host keyring with a secret key file but nothing to export: the preparation fails, naming why
+    local b3="${base}/build-badhost" h3="${base}/host-bad"
+    pacman-key --gpgdir "${b3}/gnupg" --init >/dev/null 2>&1
+    gpgconf --homedir "${b3}/gnupg" --kill all >/dev/null 2>&1
+    mkdir -p "${h3}/private-keys-v1.d"; chmod 700 "${h3}"
+    echo "not a key" > "${h3}/private-keys-v1.d/0000000000000000000000000000000000000000.key"
+    out="$( ( load_build "${b3}" "${base}/unused" && HOST_GNUPG="${h3}" && cleanup() { :; } && prepare_known_key_search ) 2>&1 )"; rc=$?
+    printf '%s\n' "${out}" | grep -i 'host' | head -n 2 | sed 's/^/    /'
+    [ "$rc" -ne 0 ] && printf '%s\n' "${out}" | grep -qi "host" \
+        && pass "T2e a host keyring with a key file but no exportable secret key: the preparation fails, naming why" \
+        || fail "T2e a host keyring with a key file but no exportable secret key: rc=${rc}"
+    rm -f "${base}/hexp" "${base}/hexp.asc"
 }
 
 # --- T5c: the build keyring is kept outside the image (construction) ------------------------------------------
@@ -1549,19 +1796,140 @@ t4c() {
     fi
 }
 
+# --- T4d: cleanup's own writes cannot end it -------------------------------------------------------------------
+# One case, as t4c_case, set -e as build.sh runs, with build.sh's own handling of SIGPIPE for the run (main's
+# trap lines on PIPE, if any, are applied here as main applies them before the first step). OUT: full (stdout on
+# /dev/full), pipe (stdout a pipe whose reader has gone before the first write). ERR: file (stderr to a file),
+# full, or pipe (stderr to the same gone pipe). RM_RAW_FAIL, TRUNC_FAIL as T4c. MOUNTED=1: the target is mounted,
+# holds a keyring, and removing it is made to fail (cleanup's own remove-and-check runs, and fails). VIA: direct
+# (cleanup called), or error. Leaves the subshell's exit status in <case>/status.
+t4d_case() {
+    local name="$1" d="${WORK}/t4d/$1" b="${WORK}/t4d/$1/build" m="${WORK}/t4d/$1/mnt" rc
+    mkdir -p "$b" "${m}/etc/pacman.d"
+    pacman-key --gpgdir "$b/gnupg" --init >/dev/null 2>&1 || { mkdir -p "$b/gnupg/private-keys-v1.d"; echo planted > "$b/gnupg/private-keys-v1.d/planted.key"; }
+    gpgconf --homedir "$b/gnupg" --kill all >/dev/null 2>&1
+    echo "[options]" > "$b/pacman.conf"
+    if [ "${MOUNTED:-0}" = 1 ]; then
+        pacman-key --gpgdir "${m}/etc/pacman.d/gnupg" --init >/dev/null 2>&1
+        gpgconf --homedir "${m}/etc/pacman.d/gnupg" --kill all >/dev/null 2>&1
+    fi
+    head -c 4096 /dev/urandom > "$b/test-image.unverified.raw"
+    t4d_inner() {
+        (
+            load_build "$b" "$m" || exit 97
+            RAW_IMAGE="$b/test-image.unverified.raw"
+            if [ "${MOUNTED:-0}" = 1 ] && declare -F prepare_known_key_search >/dev/null; then
+                HOST_GNUPG="$b/no-host-keyring"
+                prepare_known_key_search >/dev/null 2>&1
+            fi
+            LOOP_DEV=/dev/loop-test
+            mountpoint() { [ "${MOUNTED:-0}" = 1 ]; }
+            fuser() { :; }
+            sleep() { :; }
+            sync() { return 0; }
+            umount() { return 0; }
+            losetup() { return 0; }
+            rm() {
+                [ "${RM_RAW_FAIL:-0}" = 1 ] && case " $* " in *".raw "*) return 1 ;; esac
+                [ "${MOUNTED:-0}" = 1 ] && case " $* " in *"/etc/pacman.d/gnupg"*) return 1 ;; esac
+                command rm "$@"
+            }
+            truncate() { [ "${TRUNC_FAIL:-0}" = 1 ] && return 1; command truncate "$@"; }
+            # main's handling of SIGPIPE, as main sets it before the first step
+            eval "$(sed -n "/^main() {/,/^}/{/^[[:space:]]*trap [^ ]* PIPE\$/p}" "${LOAD}")"
+            set -e
+            trap cleanup EXIT
+            # From here every write fails
+            case "${OUT}" in
+                full) exec >/dev/full ;;
+                pipe) command sleep 1 ;;
+            esac
+            [ "${ERR}" = full ] && exec 2>/dev/full
+            case "${VIA:-direct}" in
+                error) error "a step failed (test)" ;;
+                *) cleanup ;;
+            esac
+        )
+    }
+    case "${OUT}/${ERR}" in
+        pipe/pipe) t4d_inner 2>&1 | true; rc="${PIPESTATUS[0]}" ;;
+        pipe/*) t4d_inner 2>"${d}/stderr" | true; rc="${PIPESTATUS[0]}" ;;
+        *) t4d_inner 2>"${d}/stderr"; rc=$? ;;
+    esac
+    echo "${rc}" > "${d}/status"
+}
+
+t4d() {
+    echo "== T4d cleanup's own writes (stdout full, a closed pipe, stderr too) cannot end it"
+    if ! has_function cleanup; then fail "T4d build.sh has no cleanup"; return; fi
+    local b c o e r st raw keyring what
+    for o in full/file pipe/file full/full pipe/pipe; do
+        for r in works rmfails; do
+            c="${o//\//-}-${r}"
+            b="${WORK}/t4d/${c}/build"
+            if [ "$r" = rmfails ]; then RM_RAW_FAIL=1 OUT="${o%/*}" ERR="${o#*/}" t4d_case "$c"; else RM_RAW_FAIL=0 OUT="${o%/*}" ERR="${o#*/}" t4d_case "$c"; fi
+            st="$(cat "${WORK}/t4d/${c}/status")"
+            raw="$(stat -c %s "$b/test-image.unverified.raw" 2>/dev/null || echo absent)"
+            keyring="$([ -e "$b/gnupg" ] || [ -e "$b/pacman.conf" ] && echo left || echo gone)"
+            what="stdout ${o%/*}, stderr ${o#*/}, rm ${r}"
+            echo "  (${c}) exit ${st}, raw image ${raw}, build keyring ${keyring}"
+            if [ "${keyring}" = gone ] && { [ "${raw}" = absent ] || [ "${raw}" = 0 ]; }; then
+                pass "T4d ${what}: cleanup removes the build keyring and the raw image is $([ "${raw}" = absent ] && echo removed || echo emptied)"
+            else
+                fail "T4d ${what}: cleanup ended early: raw image ${raw} bytes, build keyring ${keyring}, exit ${st}"
+            fi
+        done
+    done
+    # Both writes fail, rm and truncation fail: the exit status is non-zero although the loud line is not written
+    for o in full/full pipe/pipe; do
+        for e in direct error; do
+            c="${o//\//-}-nothing-${e}"
+            b="${WORK}/t4d/${c}/build"
+            RM_RAW_FAIL=1 TRUNC_FAIL=1 VIA="$e" OUT="${o%/*}" ERR="${o#*/}" t4d_case "$c"
+            st="$(cat "${WORK}/t4d/${c}/status")"
+            raw="$(stat -c %s "$b/test-image.unverified.raw" 2>/dev/null || echo absent)"
+            keyring="$([ -e "$b/gnupg" ] || [ -e "$b/pacman.conf" ] && echo left || echo gone)"
+            echo "  (${c}) exit ${st}, raw image ${raw}, build keyring ${keyring}"
+            if [ "${st}" != 0 ] && [ "${keyring}" = gone ]; then
+                pass "T4d stdout and stderr ${o%/*}, rm and truncation fail, via ${e}: build keyring removed, exit status ${st} (non-zero)"
+            else
+                fail "T4d stdout and stderr ${o%/*}, rm and truncation fail, via ${e}: exit ${st}, build keyring ${keyring}"
+            fi
+        done
+    done
+    # A write in a function cleanup calls: the target mounted, its keyring's removal made to fail, stdout failing
+    for o in full/file pipe/file; do
+        c="mounted-${o%/*}"
+        b="${WORK}/t4d/${c}/build"
+        MOUNTED=1 OUT="${o%/*}" ERR="${o#*/}" t4d_case "$c"
+        st="$(cat "${WORK}/t4d/${c}/status")"
+        raw="$(stat -c %s "$b/test-image.unverified.raw" 2>/dev/null || echo absent)"
+        keyring="$([ -e "$b/gnupg" ] || [ -e "$b/pacman.conf" ] && echo left || echo gone)"
+        echo "  (${c}) exit ${st}, raw image ${raw}, build keyring ${keyring}"
+        if [ "${keyring}" = gone ] && [ "${raw}" = absent ] && [ ! -e "$b/test-image.raw" ]; then
+            pass "T4d mounted, the target keyring's removal fails, stdout ${o%/*}: the image is not marked checked, and is removed"
+        else
+            fail "T4d mounted, the target keyring's removal fails, stdout ${o%/*}: raw image ${raw}, verified name $([ -e "$b/test-image.raw" ] && echo present || echo absent), build keyring ${keyring}"
+        fi
+    done
+}
+
 t1
 t1b
 t1c
 t1d
+t1e
 t2
 t2b
 t2c
 t2d
+t2e
 t3
 t3b
 t4
 t4b
 t4c
+t4d
 t5
 t5c
 echo "== ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"

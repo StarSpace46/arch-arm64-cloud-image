@@ -13,6 +13,8 @@
 #   boot 3: the keyring complete: the unit is skipped, and the units that need it still start;
 #   boot 4: a keyring left by --init alone (its master key works, the shipped keys missing): the unit populates it
 #           in place, keeping its master key, and the units that need it start after.
+#   boot 5: a complete keyring with one packager's key deleted (a shipped key that no -trusted or -revoked file
+#           names): the unit populates it in place, the key is back, and the units that need it start after.
 # Boot 1 is also the failed remake: no keyring, the new one cannot be populated, nothing is renamed into place.
 # Positive control: a second container without the drop-ins, booted as boot 1: the units start although the unit
 # failed. The userland's architecture does not matter: this checks the units' dependencies, not an ARM64 boot.
@@ -204,6 +206,46 @@ else
 fi
 docker exec "$M" "${HELPER}" needed /etc/pacman.d/gnupg >/dev/null 2>&1
 [ $? = 1 ] && pass "T6 boot 4: the keyring is now complete (the next boot skips the unit)" || fail "T6 boot 4: the keyring is still not complete"
+# For boot 5: one packager's key deleted from the complete keyring (the first shipped primary key that no -trusted
+# or -revoked file names and that its shipped file does not carry as expired or revoked)
+pk5="$(docker exec "$M" bash -c '
+    s=$(mktemp -d); for k in /usr/share/pacman/keyrings/*.gpg; do n=${k%.gpg}
+        gpg --homedir "$s" --batch --no-permission-warning --with-colons --show-keys "$k" 2>/dev/null \
+            | awk -F: '"'"'/^pub:/ { v = $2; w = 1; next } w && /^fpr:/ { print $10, v; w = 0 }'"'"' \
+            | while read -r f v; do case "$v" in e|r) continue ;; esac
+                grep -qis "^$f" "$n-trusted" "$n-revoked" && continue; echo "$f"; break; done
+    done | head -n 1; gpgconf --homedir "$s" --kill all; rm -rf "$s"')"
+docker exec "$M" bash -c "gpg --homedir /etc/pacman.d/gnupg --batch --yes --no-permission-warning --delete-keys '${pk5}' >/dev/null 2>&1; gpgconf --homedir /etc/pacman.d/gnupg --kill all"
+has_key5() { docker exec "$1" gpg --homedir /etc/pacman.d/gnupg --batch --no-permission-warning --list-keys "${pk5}" >/dev/null 2>&1; }
+fpr5="$(master "$M")"
+if [ -n "${pk5}" ] && ! has_key5 "$M"; then
+    echo "  deleted the packager's key ${pk5} from the complete keyring, master key ${fpr5}"
+else
+    fail "T6 could not delete a packager's key (${pk5:-none found})"
+fi
+stop "$M"
+
+# Boot 5: the keyring missing one packager's key is populated in place
+boot "$M" normal || { fail "T6 boot 5: systemd did not come up"; exit 1; }
+report "$M"
+[ "$(prop "$M" "${UNIT}" ActiveState)" = active ] && [ "$(prop "$M" "${UNIT}" Result)" = success ] \
+    && pass "T6 boot 5: the keyring unit ran (a packager's key missing: not complete) and succeeded" \
+    || fail "T6 boot 5: the keyring unit is $(prop "$M" "${UNIT}" ActiveState)/$(prop "$M" "${UNIT}" Result)"
+ready="$(prop "$M" "${UNIT}" ActiveEnterTimestampMonotonic)"
+for u in ${CONSUMERS}; do
+    start="$(prop "$M" "$u.service" InactiveExitTimestampMonotonic)"
+    if ran "$M" "$u" && [ "${start:-0}" -ge "${ready:-0}" ] && [ "${ready:-0}" -gt 0 ]; then
+        pass "T6 boot 5: $u started after the keyring unit finished (${start} >= ${ready} us)"
+    else
+        fail "T6 boot 5: $u ran=$(ran "$M" "$u" && echo yes || echo no), started at ${start:-?}, keyring ready at ${ready:-?}"
+    fi
+done
+if [ -n "${fpr5}" ] && [ "$(master "$M")" = "${fpr5}" ] && has_key5 "$M" \
+    && ! docker exec "$M" bash -c 'compgen -G "/etc/pacman.d/gnupg.incomplete-*"' >/dev/null; then
+    pass "T6 boot 5: the packager's key is back, the master key unchanged, nothing moved aside (repopulated in place)"
+else
+    fail "T6 boot 5: master key $(master "$M") (was ${fpr5}), key back: $(has_key5 "$M" && echo yes || echo no)"
+fi
 stop "$M"
 
 # Positive control: without the drop-ins, a failed keyring unit does not hold the units back
