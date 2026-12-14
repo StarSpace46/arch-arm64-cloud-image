@@ -621,6 +621,8 @@ t2b() {
     expect_fail "armored secret-subkey block after a public-key block" "${path}"
     newtarget; path="${m}/etc/pacman.d/mirrorlist.d"; { echo "Server = https://example.invalid/\$repo"; xs --export-secret-subkeys "${fpr}"; } > "${path}"
     expect_fail "binary secret-subkey export appended to a text file" "${path}"
+    newtarget; path="${m}/etc/pacman.d/mirrorlist.gz"; xs --export-secret-keys "${fpr}" | gzip -c > "${path}"
+    expect_fail "a compressed binary secret-key export (gzip)" "${path}"
     newtarget; mkdir -p "${m}/etc/pacman.d/hooks"; path="${m}/etc/pacman.d/hooks/local.hook"; cp "${keyfile}" "${path}"
     expect_fail "a private-keys-v1.d key file, moved and renamed" "${path}"
     newtarget; path="${m}/etc/pacman.d/mirrorlist.link"; ln -s /etc/hostname "${path}"

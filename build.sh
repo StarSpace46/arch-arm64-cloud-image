@@ -481,10 +481,13 @@ remove_target_keyring() {
     return "${rc}"
 }
 
-# OpenPGP secret-key (tag 5) and secret-subkey (tag 7) packet headers, at any offset in a byte stream given as
-# "od -An -v -tu1" prints it: prints the offset of the first, if any. A header is taken as one when the packet's
-# version byte (3 to 6) and its public-key algorithm byte (an assigned number) follow it where RFC 4880 and
-# RFC 9580 put them. Text never matches: the header byte is not ASCII and the version byte is a control byte.
+# Reads a byte stream as "od -An -v -tu1" prints it. Prints "secret <offset>" for the first OpenPGP secret-key
+# (tag 5) or secret-subkey (tag 7) packet header, at any offset: a header is taken as one when the packet's version
+# byte (3 to 6) and its public-key algorithm byte (an assigned number) follow it where RFC 4880 and RFC 9580 put
+# them. Text never matches: the header byte is not ASCII and the version byte is a control byte. Otherwise prints
+# "binary <offset>" for the first control byte other than tab, newline, vertical tab, form feed and carriage
+# return: /etc/pacman.d holds text (mirror lists, hooks), and a compressed or otherwise encoded file could hide a
+# key from the reads here.
 # An awk program, so single-quoted on purpose
 # shellcheck disable=SC2016
 PGP_SECRET_PACKET_AWK='
@@ -505,8 +508,11 @@ END {
         }
         if (p < 0 || p >= n) continue
         v = b[p]
-        if ((v == 4 || v == 5 || v == 6) && ((b[p + 5] "") in alg)) { print i; exit }
-        if (v == 3 && ((b[p + 7] "") in alg)) { print i; exit }
+        if ((v == 4 || v == 5 || v == 6) && ((b[p + 5] "") in alg)) { print "secret " i; exit }
+        if (v == 3 && ((b[p + 7] "") in alg)) { print "secret " i; exit }
+    }
+    for (i = 0; i < n; i++) {
+        if (b[i] < 9 || (b[i] > 13 && b[i] < 32) || b[i] == 127) { print "binary " i; exit }
     }
 }'
 
@@ -528,15 +534,16 @@ file_has_no_secret_key() {
         1) ;;
         *) echo "  cannot search: ${f}" >&2; return 1 ;;
     esac
-    # OpenPGP secret-key or secret-subkey packets in binary, at any offset (also after other content)
+    # OpenPGP secret-key or secret-subkey packets in binary, at any offset (also after other content), and any
+    # file that is not text
     if ! out="$(od -An -v -tu1 -- "${copy}" | awk "${PGP_SECRET_PACKET_AWK}")"; then
         echo "  cannot scan: ${f}" >&2
         return 1
     fi
-    if [ -n "${out}" ]; then
-        echo "  an OpenPGP secret-key packet at byte ${out}: ${f}" >&2
-        return 1
-    fi
+    case "${out}" in
+        secret*) echo "  an OpenPGP secret-key packet at byte ${out#secret }: ${f}" >&2; return 1 ;;
+        binary*) echo "  not a text file (a control byte at byte ${out#binary }): ${f}" >&2; return 1 ;;
+    esac
     # The packets as gpg reads them: armored blocks anywhere in the file, binary from its start, compressed
     # packets opened. gpg names secret-key packets ":secret key packet:" and secret-subkey packets
     # ":secret sub key packet:". A file that is not OpenPGP data at all is fine; any other failure is not.
