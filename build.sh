@@ -12,6 +12,7 @@
 # - truncate (coreutils package)
 # - curl, pacman-key, pacman-conf (curl and pacman packages)
 # - gpg, gpgconf (gnupg package), shred, od (coreutils package), awk (gawk package)
+# - gzip (gzip package), sha256sum, base64, realpath, stat (coreutils package), find, xargs (findutils), grep
 
 set -euo pipefail
 
@@ -45,8 +46,19 @@ KEYRING_INIT_HELPER="/usr/local/sbin/pacman-keyring-firstboot"
 # Units that use the keyring: they start only once the first-boot unit has succeeded or found a complete keyring
 KEYRING_CONSUMERS="archlinux-keyring-wkd-sync.service cloud-config.service cloud-final.service"
 
-# Set by check_target_keyring_absent alone, when it passes: the image's keyring was checked gone in this run
+# Set by check_target_keyring_absent alone, when it passes, or by cleanup's own remove-and-check: the image was
+# checked in this run (no keyring, nothing unaccounted for under /etc/pacman.d, no known key anywhere). Only then is
+# the raw image renamed from ${IMAGE_NAME}.unverified.raw to ${IMAGE_NAME}.raw (mark_raw_image_verified).
 TARGET_KEYRING_VERIFIED=0
+# Set by check_target_known_keys when the search for the known keys over the whole image passes in this run
+TARGET_KNOWN_KEYS_ABSENT=0
+# Set by cleanup when an unverified raw image could be neither removed nor emptied: the script exits non-zero
+CLEANUP_FAILED=0
+
+# pacstrap copies the host's mirror list into the image (no -M); the host's own keyring holds secret key files
+# that the known-key search looks for in the image (they are only hashed, never copied)
+HOST_MIRRORLIST="/etc/pacman.d/mirrorlist"
+HOST_GNUPG="/etc/pacman.d/gnupg"
 
 # Functions
 log() {
@@ -59,59 +71,95 @@ error() {
     exit 1
 }
 
-# Runs at most once (error calls it, then the EXIT trap calls it again) and never calls error. Whatever fails here
-# is logged and cleanup goes on: it always unmounts, detaches and removes the build keyring.
+# Runs at most once (error calls it, then the EXIT trap calls it again) and never calls error. Every command here
+# is guarded: whatever fails is logged and cleanup goes on, so that it always unmounts, detaches, removes the build
+# keyring and decides on the raw image. It fails closed on the raw image: one not checked in this run is removed,
+# or emptied if it cannot be removed; if neither works, it says so on stderr and the script exits non-zero.
 cleanup() {
     [ -z "${CLEANUP_DONE:-}" ] || return 0
     CLEANUP_DONE=1
-    log "Cleaning up..."
+    log "Cleaning up..." || true
 
-    # A raw image is kept after a failure only if its keyring was checked gone in this run: by
-    # check_target_keyring_absent, or here, by removing it and running the same check while the image is mounted.
-    # In every other case it is removed below.
+    # A raw image is kept after a failure only if it was checked in this run: by check_target_keyring_absent, or
+    # here, by removing the keyring and running the same checks while the image is mounted. Only then does it carry
+    # the verified name. In every other case it is removed below.
     local keep_raw=0 why=""
     if [ "${TARGET_KEYRING_VERIFIED}" = 1 ]; then
         keep_raw=1
     elif mountpoint -q "${MOUNT_DIR}" 2>/dev/null; then
         # Kill any processes using the mount point
-        fuser -km "${MOUNT_DIR}" 2>/dev/null || true
-        sleep 1
-        if remove_target_keyring && scan_target_keyring; then
+        fuser -km "${MOUNT_DIR}" 2>/dev/null || log "fuser found nothing to stop, or failed"
+        sleep 1 || true
+        if remove_target_keyring && scan_target_known_keys && scan_target_keyring && mark_raw_image_verified; then
             keep_raw=1
-            log "No pacman keyring or secret key in the image"
+            log "Checked the image: no pacman keyring, nothing unaccounted for under /etc/pacman.d, no known key"
         else
-            why="its pacman keyring could not be removed, or the check for secret keys did not pass"
+            why="its pacman keyring could not be removed, or the image did not pass the checks"
         fi
     else
-        why="the image is not mounted, so its pacman keyring was never checked in this run"
+        why="the image is not mounted, so it was never checked in this run"
     fi
 
     # Sync before unmounting
-    sync
+    sync || log "sync failed"
 
     # Try recursive unmount, fall back to lazy unmount if needed
     if ! umount -R "${MOUNT_DIR}" 2>/dev/null; then
         log "Normal unmount failed, trying lazy unmount..."
-        umount -l "${MOUNT_DIR}" 2>/dev/null || true
+        umount -l "${MOUNT_DIR}" 2>/dev/null || log "Lazy unmount of ${MOUNT_DIR} failed (or it was not mounted)"
     fi
 
     # Detach loop device if set
     if [ -n "${LOOP_DEV:-}" ]; then
-        losetup -d "${LOOP_DEV}" 2>/dev/null || true
+        losetup -d "${LOOP_DEV}" 2>/dev/null || log "Could not detach ${LOOP_DEV}"
     fi
 
-    # The build keyring and its configuration go whether or not the raw image is kept
+    # The build keyring, its configuration and the known-key material go whether or not the raw image is kept
     remove_build_keyring || log "Could not remove all of the build keyring under ${BUILD_DIR}"
 
-    if [ -f "${RAW_IMAGE:-/nonexistent}" ] && [ "${keep_raw}" = 0 ]; then
+    if [ "${keep_raw}" = 0 ] && { [ -e "${RAW_IMAGE:-/nonexistent}" ] || [ -L "${RAW_IMAGE:-/nonexistent}" ]; }; then
         log "Removing the raw image: ${why}"
-        rm -f "${RAW_IMAGE}" || log "Could not remove the raw image ${RAW_IMAGE}"
+        rm -f -- "${RAW_IMAGE}" || log "Could not remove the raw image ${RAW_IMAGE}"
+        if [ -e "${RAW_IMAGE}" ] || [ -L "${RAW_IMAGE}" ]; then
+            # A different permission from unlinking: emptying it removes the image's content
+            truncate -s 0 -- "${RAW_IMAGE}" || log "Could not truncate the raw image ${RAW_IMAGE}"
+            if [ -f "${RAW_IMAGE}" ] && [ ! -L "${RAW_IMAGE}" ] && [ ! -s "${RAW_IMAGE}" ]; then
+                log "Emptied the raw image instead (zero bytes): ${RAW_IMAGE}"
+            else
+                echo "[ERROR] unverified image left: ${RAW_IMAGE}: it was not checked and must not be used" >&2 || true
+                CLEANUP_FAILED=1
+            fi
+        fi
     fi
 
-    # Keep BUILD_DIR only while it holds a raw image kept above
-    if [ ! -f "${RAW_IMAGE:-/nonexistent}" ]; then
+    # Keep BUILD_DIR only while it holds a raw image (kept above, or left)
+    if [ ! -e "${RAW_IMAGE:-/nonexistent}" ] && [ ! -L "${RAW_IMAGE:-/nonexistent}" ]; then
         rm -rf "${BUILD_DIR}" || log "Could not remove ${BUILD_DIR}"
     fi
+
+    # An unverified image that could be neither removed nor emptied: the script exits non-zero, also from the
+    # EXIT trap after an otherwise successful run
+    if [ "${CLEANUP_FAILED}" = 1 ]; then
+        exit 1
+    fi
+    return 0
+}
+
+# The raw image has been checked in this run: rename it to the verified name and record that. A rename of a
+# loop-attached file is safe (the loop device holds the file, not its name). Returns non-zero, and records
+# nothing, if the rename fails.
+mark_raw_image_verified() {
+    local verified="${BUILD_DIR}/${IMAGE_NAME}.raw"
+    if [ "${RAW_IMAGE:-}" != "${verified}" ]; then
+        if [ -z "${RAW_IMAGE:-}" ] || [ ! -f "${RAW_IMAGE}" ] || [ -L "${RAW_IMAGE}" ]; then
+            echo "  no raw image to mark verified: ${RAW_IMAGE:-none}" >&2
+            return 1
+        fi
+        mv --no-target-directory -- "${RAW_IMAGE}" "${verified}" || return 1
+        RAW_IMAGE="${verified}"
+        export RAW_IMAGE
+    fi
+    TARGET_KEYRING_VERIFIED=1
 }
 
 # The private build keyring holds a secret key made for this build alone: removed whenever the build exits
@@ -121,7 +169,10 @@ remove_build_keyring() {
         gpgconf --homedir "${gpg_dir}" --kill all 2>/dev/null || true
         rm -rf "${gpg_dir}"
     fi
+    # The known-key search's material (prepare_known_key_search) goes with the keyring it was made from
+    rm -rf "${BUILD_DIR:?}/known-keys"
     rm -f "${BUILD_DIR:?}/pacman.conf" "${BUILD_DIR:?}/archlinuxarm.gpg"
+    [ ! -e "${BUILD_DIR:?}/gnupg" ] && [ ! -e "${BUILD_DIR:?}/known-keys" ]
 }
 
 # Write pacstrap's configuration: the host's, with the build keyring in place of the host's and the signature
@@ -200,8 +251,9 @@ create_image() {
 setup_loop() {
     log "Setting up loop device..."
 
-    # Create raw image first (loop devices work with raw, not qcow2)
-    RAW_IMAGE="${BUILD_DIR}/${IMAGE_NAME}.raw"
+    # Create raw image first (loop devices work with raw, not qcow2). Its name says it is unverified until the
+    # image has been checked in this run (mark_raw_image_verified); anything a failure leaves says so by its name.
+    RAW_IMAGE="${BUILD_DIR}/${IMAGE_NAME}.unverified.raw"
     truncate -s "${IMAGE_SIZE}" "${RAW_IMAGE}"
 
     # Attach to loop device with partition scanning
@@ -309,10 +361,10 @@ write_keyring_init_unit() {
 Description=Initialize the pacman keyring on first boot
 Documentation=man:pacman-key(8)
 # The image ships no keyring, so each VM makes its own, with its own master key. Whether to run is decided by
-# whether /etc/pacman.d/gnupg is a complete keyring, not by whether it exists (ExecCondition= below; what
-# "complete" means is in /usr/local/sbin/pacman-keyring-firstboot). An empty or partial directory, made by
-# anything else or left by an interrupted run, is moved aside and replaced; a complete keyring, made here or by
-# hand with pacman-key --init and --populate, is never replaced.
+# whether /etc/pacman.d/gnupg is a complete keyring: one that works, tested in a copy (ExecCondition= below; what
+# "complete" means is in /usr/local/sbin/pacman-keyring-firstboot). A keyring whose master key works but which
+# misses shipped keys is populated in place, never replaced; one without a working master key (none, empty,
+# stray, an interrupted --init) is replaced by a new one, made and tested under a temporary name first.
 # The keyring is written under /etc and populated from /usr/share/pacman/keyrings: both must be mounted.
 After=local-fs.target
 # The units below use the keyring. Each also carries a drop-in with Requires= and After= on this unit, so that it
@@ -332,22 +384,12 @@ Before=sshd.service
 Type=oneshot
 RemainAfterExit=yes
 # Exits 1 when the keyring is complete: the rest is skipped, the unit is not failed, and the units that require it
-# still start (systemd.service(5), ExecCondition=). Exits 0 to run; 255 (the keyring could not be read) fails it.
+# still start (systemd.service(5), ExecCondition=). Exits 0 to run; 255 (the keyring could not be tested) fails it.
 ExecCondition=/usr/local/sbin/pacman-keyring-firstboot needed /etc/pacman.d/gnupg
-# An incomplete keyring in the way is moved aside, to a dated name beside it, and logged; never merged into
-ExecStartPre=/usr/local/sbin/pacman-keyring-firstboot set-aside /etc/pacman.d/gnupg
-# What an interrupted first boot left under the temporary name
-ExecStartPre=/usr/bin/rm -rf /etc/pacman.d/gnupg.firstboot
-# The keyring is made under a temporary name and renamed into place only when complete. If --init or --populate
-# fails, the unit fails (the journal says why), nothing is put in place, and the next boot runs it again.
-ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --init
-# Naming no keyring, --populate loads every keyring under /usr/share/pacman/keyrings, and fails if there is none
-ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --populate
-# Stop the gpg-agent the two steps started before the directory is renamed
-ExecStart=/usr/bin/gpgconf --homedir /etc/pacman.d/gnupg.firstboot --kill all
-ExecStart=/usr/bin/sync --file-system /etc/pacman.d/gnupg.firstboot
-ExecStart=/usr/bin/mv --no-target-directory /etc/pacman.d/gnupg.firstboot /etc/pacman.d/gnupg
-ExecStart=/usr/bin/sync --file-system /etc/pacman.d
+# Repairs the keyring in place when its master key works; otherwise makes a new one under
+# /etc/pacman.d/gnupg.firstboot, tests it, moves the old one aside and renames the new one into place. Any failure
+# fails the unit (the journal says why), nothing incomplete is renamed into place, and the next boot runs it again.
+ExecStart=/usr/local/sbin/pacman-keyring-firstboot setup /etc/pacman.d/gnupg
 
 [Install]
 WantedBy=multi-user.target
@@ -358,76 +400,218 @@ UNIT_EOF
 #   pacman-keyring-firstboot needed DIR
 #       exits 0 if DIR is not a complete pacman keyring (the unit runs), 1 if it is (the unit is skipped), 255 if
 #       that cannot be told (the unit fails, and the next boot tries again)
-#   pacman-keyring-firstboot set-aside DIR
-#       moves an incomplete keyring at DIR aside, to DIR.incomplete-<UTC time>, and says so
+#   pacman-keyring-firstboot setup DIR
+#       makes DIR a complete pacman keyring, as below; exits non-zero, saying why, if it cannot
 #
-# A complete keyring is what "pacman-key --init" and then "pacman-key --populate" leave, here or by hand. It has:
-#   - pubring.gpg and trustdb.gpg, not empty: --init writes both, and pacman-key's check_keyring refuses a
-#     keyring that cannot read either;
-#   - a secret key under private-keys-v1.d: --init makes the keyring's own master key, and --populate refuses
-#     to run without one;
-#   - in trustdb.gpg, an owner-trust value other than ultimate: --init gives only its own master key owner trust,
-#     and that is ultimate; --populate imports the shipped keyrings' owner trust (/usr/share/pacman/keyrings/
-#     *-trusted) and disables their revoked keys, neither of which is ultimate.
-# An empty or stray directory, or one left by --init alone, is not complete.
+# Complete means the keyring does its job, tested in a throwaway copy (nothing is written into DIR, and the
+# gpg-agent the test starts is stopped and the copy removed). All of:
+#   (a) a working master key: a secret key ("sec" record of gpg --with-colons --with-keygrip --list-secret-keys;
+#       its "fpr" field 10 and "grp" field 10 follow it) whose owner trust is ultimate ("<fpr>:6:" in
+#       gpg --export-ownertrust), whose key file private-keys-v1.d/<keygrip>.key is there, and which signs a scratch
+#       message that then verifies ("[GNUPG:] VALIDSIG" naming that fingerprint as signer and primary key, from
+#       gpg --status-fd 1 --verify). This proves the secret and the public key match, not just that files exist.
+#   (b) the shipped keys trusted through it: pacman-key --populate (populate_keyring) reads every keyring
+#       /usr/share/pacman/keyrings/<name>.gpg, locally signs each key in <name>-trusted with the master key and
+#       imports that file's owner trust. So each fingerprint in each <name>-trusted ("<fpr>:<level>:") must have
+#       that owner trust in gpg --export-ownertrust, and a validity (field 2 of its "pub" record in
+#       gpg --with-colons --list-keys, after gpg --check-trustdb) of f or u, which only those local signatures give;
+#       except a key that the shipped keyring file itself carries as expired (e) or revoked (r), read with
+#       gpg --show-keys --with-colons from <name>.gpg, whose validity must read the same.
+#   (c) the shipped revoked keys disabled: populate_keyring disables each key in <name>-revoked
+#       (gpg --edit-key, "disable"). So each fingerprint in each <name>-revoked that <name>.gpg holds must be in the
+#       keyring with the D flag (field 12 of its "pub" record). A fingerprint <name>.gpg does not hold is never
+#       imported by --populate, so it is not looked for.
+# With no keyring under /usr/share/pacman/keyrings, nothing is complete (--populate refuses to run there).
+#
+# What setup does, by what the test finds:
+#   complete: nothing.
+#   (a) holds, (b) or (c) does not (for example --init without --populate, or keys the keyring package added or
+#   revoked since): pacman-key --populate in place, as the keyring package's own upgrade does, then the same test;
+#   setup fails if it still does not pass. A keyring whose master key works is never moved aside.
+#   (a) does not hold (no directory, empty, stray, an interrupted --init, a master key that does not sign): a new
+#   keyring is made under DIR.firstboot with pacman-key --init and --populate and must pass the same test before
+#   anything else is done; only then is DIR moved aside, to DIR.incomplete-<UTC time>, and the new keyring renamed
+#   into place. Making the new keyring first also shows the test itself works in this boot; DIR is then tested
+#   again and kept (populated in place if need be) if its master key works on that second test, so a keyring is
+#   never moved aside because gpg could not run. If anything fails, setup fails and nothing is renamed into place.
 set -u
 dir="${2:-}"
-[ -n "${dir}" ] || { echo "usage: pacman-keyring-firstboot needed|set-aside DIR" >&2; exit 255; }
+[ -n "${dir}" ] || { echo "usage: pacman-keyring-firstboot needed|setup DIR" >&2; exit 255; }
+keyrings=/usr/share/pacman/keyrings
 
-# 0: complete; 1: not complete; 2: cannot tell
-complete() {
-    local tmp out rc
-    [ -d "${dir}" ] || return 1
-    [ -s "${dir}/pubring.gpg" ] && [ -s "${dir}/trustdb.gpg" ] || return 1
-    compgen -G "${dir}/private-keys-v1.d/*.key" > /dev/null || return 1
-    # Read the owner trust from a copy, so that nothing is written into the keyring and no agent starts for it
+g_() { gpg --homedir "$1" --batch --no-permission-warning "${@:2}"; }
+
+# Test a copy of a keyring (see above). 0: complete; 1: (a) holds, (b) or (c) does not; 3: (a) does not hold.
+test_copy() {
+    local g="$1" tmp="$2" secs ot keys fpr grip master="" k name v s flags level
+    secs="$(g_ "$g" --with-colons --with-keygrip --list-secret-keys 2>/dev/null)" || return 3
+    ot="$(g_ "$g" --export-ownertrust 2>/dev/null)" || return 3
+    printf 'pacman-keyring-firstboot test message\n' > "${tmp}/msg" || return 3
+    while read -r fpr grip; do
+        [ -n "${fpr}" ] && [ -n "${grip}" ] || continue
+        printf '%s\n' "${ot}" | grep -qx "${fpr}:6:" || continue
+        [ -f "${g}/private-keys-v1.d/${grip}.key" ] || continue
+        rm -f "${tmp}/msg.sig"
+        g_ "$g" --yes --pinentry-mode loopback --passphrase '' --local-user "${fpr}!" \
+            --output "${tmp}/msg.sig" --detach-sign "${tmp}/msg" > /dev/null 2>&1 || continue
+        if g_ "$g" --status-fd 1 --verify "${tmp}/msg.sig" "${tmp}/msg" 2> /dev/null \
+            | grep -qE "^\[GNUPG:\] VALIDSIG ${fpr} .* ${fpr}\$"; then
+            master="${fpr}"
+            break
+        fi
+    done < <(printf '%s\n' "${secs}" | awk -F: '
+        /^sec:/ { want = 1; fpr = ""; next }
+        /^ssb:/ { want = 0; next }
+        want && /^fpr:/ && fpr == "" { fpr = $10; next }
+        want && /^grp:/ { print fpr, $10; want = 0 }')
+    [ -n "${master}" ] || return 3
+
+    # (b) and (c), against what the shipped keyrings say
+    compgen -G "${keyrings}/*.gpg" > /dev/null || return 1
+    g_ "$g" --check-trustdb > /dev/null 2>&1 || return 1
+    keys="$(g_ "$g" --with-colons --list-keys 2>/dev/null | awk -F: '
+        /^pub:/ { v = $2; f = $12; want = 1; next }
+        want && /^fpr:/ { print $10, v, f; want = 0 }')" || return 1
+    mkdir -m 700 "${tmp}/show" || return 1
+    for k in "${keyrings}"/*.gpg; do
+        name="${k%.gpg}"
+        # Fingerprint and validity of each key as the shipped file carries it (- unless expired or revoked)
+        s="$(g_ "${tmp}/show" --with-colons --show-keys "${k}" 2>/dev/null | awk -F: '
+            /^pub:/ { v = $2; want = 1; next }
+            want && /^fpr:/ { print $10, v; want = 0 }')" || return 1
+        if [ -s "${name}-trusted" ]; then
+            while IFS=: read -r fpr level _; do
+                [ -n "${fpr}" ] && [ "${fpr:0:1}" != "#" ] || continue
+                printf '%s\n' "${ot}" | grep -qx "${fpr}:${level}:" || return 1
+                v="$(printf '%s\n' "${keys}" | awk -v f="${fpr}" '$1 == f { print $2; exit }')"
+                case "$(printf '%s\n' "${s}" | awk -v f="${fpr}" '$1 == f { print $2; exit }')" in
+                    "") return 1 ;;
+                    e) [ "${v}" = e ] || return 1 ;;
+                    r) [ "${v}" = r ] || return 1 ;;
+                    *) case "${v}" in f|u) ;; *) return 1 ;; esac ;;
+                esac
+            done < "${name}-trusted"
+        fi
+        if [ -s "${name}-revoked" ]; then
+            while read -r fpr _; do
+                [ -n "${fpr}" ] && [ "${fpr:0:1}" != "#" ] || continue
+                printf '%s\n' "${s}" | awk -v f="${fpr}" '$1 == f { found = 1 } END { exit !found }' || continue
+                flags="$(printf '%s\n' "${keys}" | awk -v f="${fpr}" '$1 == f { print "x" $3; exit }')"
+                case "${flags}" in x*D*) ;; *) return 1 ;; esac
+            done < "${name}-revoked"
+        fi
+    done
+    return 0
+}
+
+# Test DIR (see above) in a throwaway copy. 0: complete; 1: the master key works, the rest not; 3: no working
+# master key (also when DIR is not a directory); 2: cannot tell (no copy could be made).
+check() {
+    local d="$1" tmp rc
+    [ -d "${d}" ] && [ ! -L "${d}" ] || return 3
     tmp="$(mktemp -d)" || return 2
-    if ! cp -- "${dir}/trustdb.gpg" "${tmp}/trustdb.gpg"; then
+    if ! cp -R -- "${d}" "${tmp}/gnupg"; then
         rm -rf "${tmp}"
         return 2
     fi
-    out="$(gpg --homedir "${tmp}" --batch --no-autostart --no-permission-warning --export-ownertrust)"
+    # A gpg-agent socket copied from DIR would point at an agent that is not this copy's
+    find "${tmp}/gnupg" -type s -delete || { rm -rf "${tmp}"; return 2; }
+    test_copy "${tmp}/gnupg" "${tmp}"
     rc=$?
-    gpgconf --homedir "${tmp}" --kill all > /dev/null 2>&1
+    gpgconf --homedir "${tmp}/gnupg" --kill all > /dev/null 2>&1
     rm -rf "${tmp}"
-    [ "${rc}" -eq 0 ] || return 2
-    printf '%s\n' "${out}" | grep -E '^[0-9A-Fa-f]+:[0-9]+:$' | grep -qv ':6:$' || return 1
-    return 0
+    return "${rc}"
+}
+
+# The master key works and the rest does not: pacman-key --populate in place, then the same test
+populate_in_place() {
+    local prc
+    echo "${dir} has a working master key but is not complete: populating it in place"
+    pacman-key --gpgdir "${dir}" --populate
+    prc=$?
+    gpgconf --homedir "${dir}" --kill all > /dev/null 2>&1
+    [ "${prc}" -eq 0 ] || { echo "pacman-key --populate failed for ${dir}" >&2; return 1; }
+    check "${dir}" || { echo "${dir} is still not complete after --populate" >&2; return 1; }
+    sync --file-system "${dir}" || return 1
+    echo "Populated ${dir} in place: complete"
 }
 
 case "${1:-}" in
     needed)
-        complete
+        check "${dir}"
         case $? in
             0) echo "${dir} is a complete pacman keyring: nothing to do"; exit 1 ;;
-            1) echo "${dir} is not a complete pacman keyring: making one"; exit 0 ;;
-            *) echo "Could not read the owner trust of ${dir}" >&2; exit 255 ;;
+            1|3) echo "${dir} is not a complete pacman keyring"; exit 0 ;;
+            *) echo "Could not test ${dir}" >&2; exit 255 ;;
         esac
         ;;
-    set-aside)
-        [ -e "${dir}" ] || [ -L "${dir}" ] || exit 0
-        complete
-        case $? in
-            0) echo "${dir} is a complete pacman keyring: not moving it" >&2; exit 1 ;;
-            1) ;;
-            *) echo "Could not read the owner trust of ${dir}: not moving it" >&2; exit 1 ;;
+    setup)
+        check "${dir}"
+        rc=$?
+        case "${rc}" in
+            0)
+                echo "${dir} is a complete pacman keyring: nothing to do"
+                exit 0
+                ;;
+            1)
+                populate_in_place || exit 1
+                exit 0
+                ;;
+            3) ;;
+            *)
+                echo "Could not test ${dir}: nothing changed" >&2
+                exit 1
+                ;;
         esac
-        base="${dir}.incomplete-$(date -u +%Y%m%dT%H%M%SZ)"
-        aside="${base}"
-        i=1
-        while [ -e "${aside}" ] || [ -L "${aside}" ]; do
-            aside="${base}.${i}"
-            i=$((i + 1))
-        done
-        # A gpg-agent something else started for it
-        if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
-            gpgconf --homedir "${dir}" --kill all > /dev/null 2>&1 || echo "Could not stop a gpg-agent for ${dir}" >&2
+        # No working master key: make a new keyring under a temporary name and test it before anything moves
+        new="${dir}.firstboot"
+        echo "${dir} has no working master key: making a new keyring"
+        rm -rf -- "${new}" || { echo "Could not remove ${new}" >&2; exit 1; }
+        pacman-key --gpgdir "${new}" --init
+        prc=$?
+        # Naming no keyring, --populate loads every keyring under /usr/share/pacman/keyrings, and fails if none
+        [ "${prc}" -eq 0 ] && pacman-key --gpgdir "${new}" --populate
+        prc=$?
+        gpgconf --homedir "${new}" --kill all > /dev/null 2>&1
+        [ "${prc}" -eq 0 ] || { echo "pacman-key --init or --populate failed: nothing renamed into place" >&2; exit 1; }
+        check "${new}" || { echo "The new keyring ${new} is not complete: nothing renamed into place" >&2; exit 1; }
+        sync --file-system "${new}" || exit 1
+        # The test has now worked in this boot (on the new keyring). Test the old one again before moving it: if its
+        # master key works after all, it is kept (and populated in place if need be) and the new one is dropped.
+        check "${dir}"
+        rc=$?
+        case "${rc}" in
+            0|1)
+                rm -rf -- "${new}" || echo "Could not remove ${new}" >&2
+                echo "${dir} has a working master key on a second test: keeping it"
+                [ "${rc}" = 0 ] && exit 0
+                populate_in_place || exit 1
+                exit 0
+                ;;
+            3) ;;
+            *) echo "Could not test ${dir}: nothing renamed into place" >&2; exit 1 ;;
+        esac
+        if [ -e "${dir}" ] || [ -L "${dir}" ]; then
+            base="${dir}.incomplete-$(date -u +%Y%m%dT%H%M%SZ)"
+            aside="${base}"
+            i=1
+            while [ -e "${aside}" ] || [ -L "${aside}" ]; do
+                aside="${base}.${i}"
+                i=$((i + 1))
+            done
+            # A gpg-agent something else started for it
+            if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
+                gpgconf --homedir "${dir}" --kill all > /dev/null 2>&1 || echo "Could not stop a gpg-agent for ${dir}" >&2
+            fi
+            mv --no-target-directory -- "${dir}" "${aside}" || { echo "Could not move ${dir} aside" >&2; exit 1; }
+            echo "Moved a pacman keyring without a working master key aside: ${aside}"
         fi
-        mv --no-target-directory -- "${dir}" "${aside}" || { echo "Could not move ${dir} aside" >&2; exit 1; }
-        echo "Moved an incomplete pacman keyring aside: ${aside}"
+        mv --no-target-directory -- "${new}" "${dir}" || { echo "Could not rename ${new} to ${dir}" >&2; exit 1; }
+        sync --file-system "$(dirname -- "${dir}")" || exit 1
+        echo "Made a new pacman keyring: ${dir}"
         ;;
     *)
-        echo "usage: pacman-keyring-firstboot needed|set-aside DIR" >&2
+        echo "usage: pacman-keyring-firstboot needed|setup DIR" >&2
         exit 255
         ;;
 esac
@@ -516,8 +700,12 @@ END {
     }
 }'
 
-# Look for secret-key material in one regular file, by its content: returns 1, saying why on stderr, if the file
-# holds any or cannot be read or parsed; 0 if it holds none. work is a private directory for this check.
+# A backstop, not the check that establishes absence: it recognises some forms of secret-key material in one
+# regular file (GnuPG private-key files, OpenPGP secret-key packets in binary or armored, and any file that is not
+# text), not every form (base64 of a binary export, or an encrypted message, is text and passes it). Absence is
+# established by provenance (scan_target_keyring), construction and the known-key search. Returns 1, saying why
+# on stderr, if the file holds what it recognises or cannot be read or parsed; 0 otherwise. work is a private
+# directory for this check.
 file_has_no_secret_key() {
     local f="$1" work="$2" copy="$2/copy" home="$2/home" out rc
     # Read once: a read error is seen here, and every look below reads the same bytes
@@ -561,12 +749,20 @@ file_has_no_secret_key() {
     return 0
 }
 
-# Look at every entry under the image's /etc/pacman.d: says on stderr, and returns 1, if a pacman keyring is
-# there, if any file holds secret-key material (by content, whatever its name), if any entry is not a regular file
-# or a directory, or if anything cannot be read or the look itself fails. Never calls error, so that cleanup can
-# use it.
+# Account for every entry under the image's /etc/pacman.d (provenance): says on stderr, naming the path, and
+# returns 1, if a pacman keyring is there; if any regular file is neither (i) owned by an installed package whose
+# mtree in the image's own local database (var/lib/pacman/local/<pkg>/mtree, gzip) gives a sha256digest equal to
+# the file's, nor (ii) /etc/pacman.d/mirrorlist byte-identical to the host's (pacstrap copies the host's mirror
+# list into the image after installing, as the build does not pass -M; the build itself writes nothing there);
+# if any entry is not a regular file or a directory; or if anything cannot be read, or the look itself fails.
+# A file that is not accounted for fails whatever its content or encoding. Every regular file also goes through
+# file_has_no_secret_key, a backstop that recognises some forms of secret-key material; absence of the keys
+# that matter is established by this provenance rule, by construction (check_build_keys_outside_target) and by
+# the search for the known keys over the whole image (scan_target_known_keys), not by recognising formats.
+# Never calls error, so that cleanup can use it.
 scan_target_keyring() {
-    local dir="${MOUNT_DIR}/etc/pacman.d" work rec type path bad=0
+    local dir="${MOUNT_DIR}/etc/pacman.d" localdb="${MOUNT_DIR}/var/lib/pacman/local" work rec type path rel
+    local sum owners pkg digest ok bad=0 rc
     if [ -e "${dir}/gnupg" ] || [ -L "${dir}/gnupg" ]; then
         echo "  a pacman keyring: ${dir}/gnupg" >&2
         bad=1
@@ -589,23 +785,222 @@ scan_target_keyring() {
                     echo "  cannot read directory: ${path}" >&2
                     bad=1
                 fi
+                continue
                 ;;
-            f) file_has_no_secret_key "${path}" "${work}" || bad=1 ;;
-            *) echo "  not a regular file or directory (type ${type}): ${path}" >&2; bad=1 ;;
+            f) ;;
+            *) echo "  not a regular file or directory (type ${type}): ${path}" >&2; bad=1; continue ;;
         esac
+        file_has_no_secret_key "${path}" "${work}" || bad=1
+        rel="${path#"${MOUNT_DIR}"/}"
+        if ! sum="$(sha256sum < "${path}")"; then
+            echo "  cannot read: ${path}" >&2
+            bad=1
+            continue
+        fi
+        sum="${sum%% *}"
+        # (i) The packages that list the file in their file list, and the digest each one's mtree gives it
+        ok=0
+        owners=""
+        for pkg in "${localdb}"/*/; do
+            [ -f "${pkg}desc" ] || continue
+            grep -qFx -- "${rel}" "${pkg}files" 2>/dev/null
+            rc=$?
+            case "${rc}" in
+                0) owners="${owners} ${pkg}" ;;
+                1) ;;
+                *) echo "  cannot read the file list of package ${pkg}: ${path}" >&2; bad=1 ;;
+            esac
+        done
+        for pkg in ${owners}; do
+            if ! gzip -dc -- "${pkg}mtree" > "${work}/mtree"; then
+                echo "  cannot read the mtree of package ${pkg} that owns it: ${path}" >&2
+                bad=1
+                continue
+            fi
+            if ! digest="$(awk -v n="./${rel}" '$1 == n { for (i = 2; i <= NF; i++) if ($i ~ /^sha256digest=/) { print substr($i, 14); exit } }' "${work}/mtree")"; then
+                echo "  cannot read the mtree of package ${pkg} that owns it: ${path}" >&2
+                bad=1
+                continue
+            fi
+            [ -n "${digest}" ] && [ "${digest}" = "${sum}" ] && ok=1
+        done
+        # (ii) The mirror list pacstrap copies from the host
+        if [ "${ok}" = 0 ] && [ "${rel}" = "etc/pacman.d/mirrorlist" ]; then
+            if ! digest="$(sha256sum < "${HOST_MIRRORLIST}")"; then
+                echo "  cannot read the host's mirror list ${HOST_MIRRORLIST}: ${path}" >&2
+                bad=1
+            elif [ "${digest%% *}" = "${sum}" ]; then
+                ok=1
+            fi
+        fi
+        if [ "${ok}" = 0 ]; then
+            if [ -n "${owners}" ]; then
+                echo "  not as its package installed it (sha256 differs from the package's mtree), and not the host's mirror list: ${path}" >&2
+            else
+                echo "  owned by no installed package, and not the host's mirror list: ${path}" >&2
+            fi
+            bad=1
+        fi
     done < "${work}/entries"
     gpgconf --homedir "${work}/home" --kill all > /dev/null 2>&1
     rm -rf "${work}" || { echo "  could not remove ${work}" >&2; bad=1; }
     return "${bad}"
 }
 
-# Fail the build if the image holds a pacman keyring or any secret key under /etc/pacman.d. Passing is recorded
-# for cleanup, which keeps a raw image after a later failure only if this passed.
+# Construction: the only secret keys the build holds are its own build keyring's (under BUILD_DIR) and, on the
+# host, the host's keyring, which pacstrap -G does not copy. Fail the build, before pacstrap, unless BUILD_DIR and
+# the keyring pacstrap's configuration names lie outside the image's mount point.
+check_build_keys_outside_target() {
+    local build mount gpgdir
+    build="$(realpath -m -- "${BUILD_DIR}")" || error "Could not resolve ${BUILD_DIR}"
+    mount="$(realpath -m -- "${MOUNT_DIR}")" || error "Could not resolve ${MOUNT_DIR}"
+    case "${build}/" in
+        "${mount}/"*) error "The build directory ${build} is inside the image's mount point ${mount}" ;;
+    esac
+    gpgdir="$(pacman-conf -c "${PACMAN_CONF}" GPGDir)" || error "Could not read GPGDir from ${PACMAN_CONF}"
+    gpgdir="$(realpath -m -- "${gpgdir}")" || error "Could not resolve ${gpgdir}"
+    case "${gpgdir}/" in
+        "${mount}/"*) error "The build keyring ${gpgdir} is inside the image's mount point ${mount}" ;;
+        "${build}/"*) ;;
+        *) error "The build keyring ${gpgdir} is not the build's own (under ${build})" ;;
+    esac
+    log "The build directory and its keyring are outside the image's mount point"
+}
+
+# Prepare the search for the known keys (scan_target_known_keys), under BUILD_DIR/known-keys (mode 700, files
+# 600), removed with the build keyring and never printed:
+#   names    the keygrip of each secret key file of the build keyring and of the host's keyring
+#            (private-keys-v1.d/<keygrip>.key; the host has none when it has no keyring, and that is logged);
+#   sums     the sha256 and size of each of those files (the host's files are only hashed, never copied);
+#   windows  fixed strings from the build key's binary secret export that do not occur in its public export:
+#            12-byte raw windows (none holding a newline or NUL byte), and 16-character base64 windows of the
+#            export at each of the three byte alignments. A base64 text of the export, wrapped at any width from
+#            60 to 76 columns, holds every one of its 16-character windows that does not cross a line end; the
+#            windows are taken back to back, so a line end falls inside at most one of them in each 64-character
+#            stretch of a line, and most of them stay whole.
+prepare_known_key_search() {
+    local kd="${BUILD_DIR}/known-keys" d f f_name hex pubhex b64 pub64 a i w n=0
+    if ! { rm -rf "${kd}" && (umask 077 && mkdir "${kd}"); }; then
+        error "Could not make ${kd}"
+    fi
+    (
+        umask 077
+        : > "${kd}/names" && : > "${kd}/sums" && : > "${kd}/windows" || exit 1
+        for d in "${BUILD_DIR}/gnupg" "${HOST_GNUPG}"; do
+            if [ ! -d "${d}/private-keys-v1.d" ]; then
+                [ "${d}" = "${HOST_GNUPG}" ] && echo "[known keys] the host has no keyring at ${d}: nothing of it to look for"
+                continue
+            fi
+            for f in "${d}"/private-keys-v1.d/*.key; do
+                [ -f "${f}" ] || continue
+                f_name="$(basename -- "${f}" .key)" || exit 1
+                printf '%s\n' "${f_name}" >> "${kd}/names" || exit 1
+                printf '%s %s\n' "$(sha256sum < "${f}" | cut -d' ' -f1)" "$(stat -c %s -- "${f}")" >> "${kd}/sums" || exit 1
+            done
+        done
+        gpg --homedir "${BUILD_DIR}/gnupg" --batch --no-permission-warning --pinentry-mode loopback --passphrase '' \
+            --export-secret-keys > "${kd}/export" || exit 1
+        gpg --homedir "${BUILD_DIR}/gnupg" --batch --no-permission-warning --export > "${kd}/public" || exit 1
+        [ -s "${kd}/export" ] && [ -s "${kd}/public" ] || exit 1
+    ) || error "Could not prepare the search for the build's and the host's keys"
+    grep -q . "${kd}/names" || error "The build keyring has no secret key file to look for"
+    # Raw windows, as hex, then written as bytes
+    hex="$(od -An -v -tx1 -- "${kd}/export" | tr -d ' \n')" || error "Could not read the build key's export"
+    pubhex="$(od -An -v -tx1 -- "${kd}/public" | tr -d ' \n')" || error "Could not read the build key's public export"
+    for ((i = 0; i + 24 <= ${#hex}; i += 24)); do
+        w="${hex:i:24}"
+        [[ "${pubhex}" == *"${w}"* ]] && continue
+        [[ "${w}" =~ ^(..)*(00|0a) ]] && continue
+        # shellcheck disable=SC2059 # the format is the window, written as \x escapes
+        printf "$(printf '%s' "${w}" | sed 's/../\\x&/g')\n" >> "${kd}/windows" || error "Could not write ${kd}/windows"
+        n=$((n + 1))
+    done
+    # base64 windows at each alignment, skipping the first group (it depends on what precedes the export) and
+    # the last (padding)
+    for a in 0 1 2; do
+        b64="$(tail -c "+$((a + 1))" -- "${kd}/export" | base64 -w 0)" || error "Could not encode the build key's export"
+        pub64="$(for i in 0 1 2; do tail -c "+$((i + 1))" -- "${kd}/public" | base64 -w 0; echo; done)" \
+            || error "Could not encode the build key's public export"
+        for ((i = 4; i + 16 <= ${#b64} - 4; i += 16)); do
+            w="${b64:i:16}"
+            [[ "${pub64}" == *"${w}"* ]] && continue
+            printf '%s\n' "${w}" >> "${kd}/windows" || error "Could not write ${kd}/windows"
+            n=$((n + 1))
+        done
+    done
+    [ "${n}" -gt 0 ] || error "No search windows could be taken from the build key's export"
+    log "Prepared the search for $(wc -l < "${kd}/names") known secret key files and ${n} windows of the build key"
+}
+
+# Search the whole mounted image for the known keys (prepare_known_key_search): fails, naming each path, for any
+# directory named private-keys-v1.d, any entry whose name holds one of the keygrips, any regular file whose
+# sha256 equals one of the key files', and any file holding one of the build key's windows (one grep -rFl pass,
+# raw bytes and base64). Errors fail the search. Never calls error, so that cleanup can use it.
+scan_target_known_keys() {
+    local kd="${BUILD_DIR}/known-keys" bad=0 rc out grip sum size args=() p
+    if [ ! -s "${kd}/names" ] || [ ! -s "${kd}/windows" ] || [ ! -f "${kd}/sums" ]; then
+        echo "  the search for the known keys was not prepared in this run" >&2
+        return 1
+    fi
+    if [ ! -d "${MOUNT_DIR}" ]; then
+        echo "  not a directory: ${MOUNT_DIR}" >&2
+        return 1
+    fi
+    # Names: private-keys-v1.d, or a keygrip in any letter case
+    args=(-name private-keys-v1.d)
+    while IFS= read -r grip; do
+        [ -n "${grip}" ] && args+=(-o -iname "*${grip}*")
+    done < "${kd}/names"
+    if ! out="$(find "${MOUNT_DIR}" \( "${args[@]}" \) -print)"; then
+        echo "  could not search every name under ${MOUNT_DIR}" >&2
+        bad=1
+    fi
+    while IFS= read -r p; do
+        [ -n "${p}" ] && { echo "  a known secret key's name, or a private-keys-v1.d directory: ${p}" >&2; bad=1; }
+    done <<< "${out}"
+    # Contents: files of a key file's size, hashed
+    while read -r sum size; do
+        [ -n "${sum}" ] || continue
+        if ! out="$(find "${MOUNT_DIR}" -type f -size "${size}c" -print0 | xargs -0 -r sha256sum --)"; then
+            echo "  could not hash every file of ${size} bytes under ${MOUNT_DIR}" >&2
+            bad=1
+        fi
+        while IFS= read -r p; do
+            [ "${p%% *}" = "${sum}" ] && { echo "  a copy of a known secret key file: ${p#* }" >&2; bad=1; }
+        done <<< "${out}"
+    done < "${kd}/sums"
+    # The build key's windows, raw and base64, in one pass
+    out="$(LC_ALL=C grep -rFl -f "${kd}/windows" -- "${MOUNT_DIR}")"
+    rc=$?
+    while IFS= read -r p; do
+        [ -n "${p}" ] && { echo "  holds the build key's secret export (raw or base64): ${p}" >&2; bad=1; }
+    done <<< "${out}"
+    if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 1 ]; then
+        echo "  the search for the build key's export failed (grep exit ${rc})" >&2
+        bad=1
+    fi
+    return "${bad}"
+}
+
+# Fail the build if the build keyring's or the host keyring's secret key is anywhere in the image. Passing is
+# recorded for check_target_keyring_absent, which marks the image verified only if this passed in this run.
+check_target_known_keys() {
+    scan_target_known_keys \
+        || error "The image holds a known secret key, or the search for it failed (listed above)"
+    TARGET_KNOWN_KEYS_ABSENT=1
+    log "No known secret key anywhere in the image"
+}
+
+# Fail the build if the image holds a pacman keyring or anything unaccounted for under /etc/pacman.d, or if the
+# known-key search did not pass in this run. Passing renames the raw image to its verified name and records it
+# for cleanup, which keeps a raw image after a later failure only if it carries that name.
 check_target_keyring_absent() {
+    [ "${TARGET_KNOWN_KEYS_ABSENT}" = 1 ] \
+        || error "The search for the known keys has not passed in this run (check_target_known_keys)"
     scan_target_keyring \
-        || error "The image holds a pacman keyring or secret key material under /etc/pacman.d, or it could not be checked (listed above)"
-    TARGET_KEYRING_VERIFIED=1
-    log "No pacman keyring or secret key in the image"
+        || error "The image holds a pacman keyring or a file under /etc/pacman.d that no package accounts for, or it could not be checked (listed above)"
+    mark_raw_image_verified || error "Could not rename the raw image to its verified name"
+    log "No pacman keyring, and nothing unaccounted for, under /etc/pacman.d in the image"
 }
 
 configure_system() {
@@ -767,6 +1162,10 @@ CHROOT_EOF
 }
 
 finalize_image() {
+    # Only an image checked in this run, under its verified name, is converted
+    if [ "${TARGET_KEYRING_VERIFIED}" != 1 ] || [ "${RAW_IMAGE:-}" != "${BUILD_DIR}/${IMAGE_NAME}.raw" ]; then
+        error "Refusing to convert ${RAW_IMAGE:-no raw image}: the image was not checked in this run"
+    fi
     log "Converting to QCOW2 format..."
 
     # Ensure all writes are flushed to disk
@@ -824,18 +1223,23 @@ main() {
     fi
 
     # Check for required tools
-    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf gpg gpgconf shred od awk; do
+    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf gpg gpgconf shred od awk gzip sha256sum base64 realpath find grep xargs stat; do
         if ! command -v "$cmd" &> /dev/null; then
             error "Required command not found: $cmd"
         fi
     done
 
-    # Setup cleanup trap
-    trap cleanup EXIT INT TERM
+    # Setup cleanup trap. On INT or TERM, cleanup runs and the script exits non-zero: with the raw image removed or
+    # emptied, a build that carried on after a signal would have nothing coherent to finish.
+    trap cleanup EXIT
+    trap 'cleanup; exit 130' INT
+    trap 'cleanup; exit 143' TERM
 
     # Execute build steps
     log "Starting Arch Linux ARM64 cloud image build..."
     setup_build_keyring
+    check_build_keys_outside_target
+    prepare_known_key_search
     create_image
     setup_loop
     create_partitions
@@ -849,6 +1253,7 @@ main() {
     optimize_image
     # After the last step that runs pacman in the image
     remove_target_keyring || error "Could not remove the pacman keyring from the image"
+    check_target_known_keys
     check_target_keyring_absent
     finalize_image
 
