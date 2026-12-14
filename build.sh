@@ -10,7 +10,7 @@
 # - losetup, partprobe, blockdev (util-linux package)
 # - sfdisk (util-linux package)
 # - truncate (coreutils package)
-# - curl, pacman-key (curl and pacman packages)
+# - curl, pacman-key, pacman-conf (curl and pacman packages)
 
 set -euo pipefail
 
@@ -74,21 +74,32 @@ cleanup() {
     fi
 }
 
-setup_host_keyring() {
-    log "Setting up the Arch Linux ARM signing key on the build host..."
+setup_build_keyring() {
+    log "Setting up a private pacman keyring for this build..."
 
-    # pacstrap checks package signatures against the build host's own keyring, not the target's.
-    # A host whose keyring is missing, or lacks this key, rejects every package.
+    # pacstrap checks package signatures against the build host's keyring, not the target's. The host's own
+    # keyring is not safe to use here: archlinux-keyring-wkd-sync rewrites it, and on a VM made from an old
+    # snapshot that overdue job starts at boot, so keys go missing while packages are being checked.
+    # This keyring belongs to this build alone.
+    local gpg_dir="${BUILD_DIR}/gnupg"
     local key_file="${BUILD_DIR}/archlinuxarm.gpg"
     curl -fsSL --retry 3 --max-time 60 -o "${key_file}" "${ALARM_KEY_URL}" \
         || error "Could not download the Arch Linux ARM signing key"
 
-    pacman-key --init || error "Could not initialize the build host's pacman keyring"
-    pacman-key --add "${key_file}" || error "Could not add the Arch Linux ARM signing key"
+    pacman-key --gpgdir "${gpg_dir}" --init || error "Could not initialize the build keyring"
+    pacman-key --gpgdir "${gpg_dir}" --add "${key_file}" || error "Could not add the Arch Linux ARM signing key"
 
-    # Adding a key does not trust it. Trust only this fingerprint; this fails if the file did not hold it.
-    pacman-key --lsign-key "${ALARM_KEY_FPR}" \
+    # Adding a key does not trust it. Trust only this fingerprint; the keyring is new, so this fails if the
+    # downloaded file did not hold it.
+    pacman-key --gpgdir "${gpg_dir}" --lsign-key "${ALARM_KEY_FPR}" \
         || error "Could not trust signing key ${ALARM_KEY_FPR}"
+
+    # The host's pacman configuration, with this keyring in place of the host's
+    PACMAN_CONF="${BUILD_DIR}/pacman.conf"
+    sed -e '/^[[:space:]]*GPGDir[[:space:]]*=/d' -e "s|^\\[options\\].*|&\nGPGDir = ${gpg_dir}|" \
+        /etc/pacman.conf > "${PACMAN_CONF}"
+    [ "$(pacman-conf -c "${PACMAN_CONF}" GPGDir)" = "${gpg_dir}" ] \
+        || error "Could not point pacman at the build keyring"
 }
 
 create_image() {
@@ -187,7 +198,7 @@ mount_filesystems() {
 
 install_base_system() {
     log "Installing base system with pacstrap (this may take 5-10 minutes)..."
-    pacstrap -K "${MOUNT_DIR}" \
+    pacstrap -C "${PACMAN_CONF}" -K "${MOUNT_DIR}" \
         ${BASE_PACKAGES} \
         ${CLOUD_PACKAGES} \
         ${BOOT_PACKAGES} \
@@ -226,10 +237,12 @@ HOSTS_EOF
 mkdir -p /etc/systemd/system/multi-user.target.wants
 mkdir -p /etc/systemd/system/cloud-init.target.wants
 ln -sf /usr/lib/systemd/system/sshd.service /etc/systemd/system/multi-user.target.wants/sshd.service
-ln -sf /usr/lib/systemd/system/cloud-init-local.service /etc/systemd/system/cloud-init.target.wants/cloud-init-local.service
-ln -sf /usr/lib/systemd/system/cloud-init.service /etc/systemd/system/cloud-init.target.wants/cloud-init.service
-ln -sf /usr/lib/systemd/system/cloud-config.service /etc/systemd/system/cloud-init.target.wants/cloud-config.service
-ln -sf /usr/lib/systemd/system/cloud-final.service /etc/systemd/system/cloud-init.target.wants/cloud-final.service
+# cloud-init-main.service runs every stage; without it the other units find no socket and do nothing
+for unit in cloud-init-main cloud-init-local cloud-init-network cloud-config cloud-final; do
+    # A link to a unit the package no longer ships would be ignored at boot without a word
+    [ -f "/usr/lib/systemd/system/${unit}.service" ] || { echo "cloud-init unit missing: ${unit}.service" >&2; exit 1; }
+    ln -sf "/usr/lib/systemd/system/${unit}.service" "/etc/systemd/system/cloud-init.target.wants/${unit}.service"
+done
 ln -sf /usr/lib/systemd/system/cloud-init.target /etc/systemd/system/multi-user.target.wants/cloud-init.target
 ln -sf /usr/lib/systemd/system/dhcpcd.service /etc/systemd/system/multi-user.target.wants/dhcpcd.service
 
@@ -408,7 +421,7 @@ main() {
     fi
 
     # Check for required tools
-    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key; do
+    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf; do
         if ! command -v "$cmd" &> /dev/null; then
             error "Required command not found: $cmd"
         fi
@@ -419,7 +432,7 @@ main() {
 
     # Execute build steps
     log "Starting Arch Linux ARM64 cloud image build..."
-    setup_host_keyring
+    setup_build_keyring
     create_image
     setup_loop
     create_partitions
