@@ -10,6 +10,7 @@
 # - losetup, partprobe, blockdev (util-linux package)
 # - sfdisk (util-linux package)
 # - truncate (coreutils package)
+# - curl, pacman-key (curl and pacman packages)
 
 set -euo pipefail
 
@@ -26,6 +27,11 @@ CLOUD_PACKAGES="cloud-init cloud-guest-utils"
 BOOT_PACKAGES="grub efibootmgr"
 NETWORK_PACKAGES="dhcpcd openssh"
 UTILITY_PACKAGES="sudo vim"
+
+# Arch Linux ARM package signing key ("Arch Linux ARM Build System"). The file is the one in the
+# archlinuxarm-keyring package, at a fixed commit; only the key with this exact fingerprint is trusted.
+ALARM_KEY_FPR="68B3537F39A313B3E574D06777193F152BDBE6A6"
+ALARM_KEY_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/ae2857c9688a4bf41b0e26358aeb3ee096baee66/core/archlinuxarm-keyring/archlinuxarm.gpg"
 
 # Functions
 log() {
@@ -66,6 +72,23 @@ cleanup() {
     if [ ! -f "${RAW_IMAGE:-/nonexistent}" ]; then
         rm -rf "${BUILD_DIR}"
     fi
+}
+
+setup_host_keyring() {
+    log "Setting up the Arch Linux ARM signing key on the build host..."
+
+    # pacstrap checks package signatures against the build host's own keyring, not the target's.
+    # A host whose keyring is missing, or lacks this key, rejects every package.
+    local key_file="${BUILD_DIR}/archlinuxarm.gpg"
+    curl -fsSL --retry 3 --max-time 60 -o "${key_file}" "${ALARM_KEY_URL}" \
+        || error "Could not download the Arch Linux ARM signing key"
+
+    pacman-key --init || error "Could not initialize the build host's pacman keyring"
+    pacman-key --add "${key_file}" || error "Could not add the Arch Linux ARM signing key"
+
+    # Adding a key does not trust it. Trust only this fingerprint; this fails if the file did not hold it.
+    pacman-key --lsign-key "${ALARM_KEY_FPR}" \
+        || error "Could not trust signing key ${ALARM_KEY_FPR}"
 }
 
 create_image() {
@@ -385,7 +408,7 @@ main() {
     fi
 
     # Check for required tools
-    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate; do
+    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key; do
         if ! command -v "$cmd" &> /dev/null; then
             error "Required command not found: $cmd"
         fi
@@ -396,6 +419,7 @@ main() {
 
     # Execute build steps
     log "Starting Arch Linux ARM64 cloud image build..."
+    setup_host_keyring
     create_image
     setup_loop
     create_partitions
