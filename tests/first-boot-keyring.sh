@@ -17,8 +17,9 @@
 # not an ARM64 build. Every key the tests make is made under a temporary directory and removed at exit.
 #
 # pass and fail always succeed, so "a && pass || fail" is safe (SC2015); the single-quoted programs are run by
-# another bash on purpose (SC2016); BUILD_DIR, MOUNT_DIR and RAW_IMAGE are read by build.sh's functions (SC2034).
-# shellcheck disable=SC2015,SC2016,SC2034
+# another bash on purpose (SC2016); BUILD_DIR, MOUNT_DIR and RAW_IMAGE are read by build.sh's functions (SC2034);
+# the stubs and recorders that stand in for build.sh's functions and commands are called by build.sh (SC2317).
+# shellcheck disable=SC2015,SC2016,SC2034,SC2317
 
 set -uo pipefail
 
@@ -368,6 +369,7 @@ t1b() {
         while IFS= read -r exe; do
             [ -e "${vd}${exe}" ] || { mkdir -p "${vd}$(dirname "${exe}")" && cp "${exe}" "${vd}${exe}"; }
         done < <(sed -n 's/^Exec[A-Za-z]*=[-@:+!]*\([^ ]*\).*/\1/p' "${vd}/etc/systemd/system/"*.service | sort -u)
+        # shellcheck disable=SC2086 # CONSUMERS is a list of unit names
         out="$(systemd-analyze verify --man=no --root="${vd}" "${UNIT_NAME}" ${CONSUMERS} sshd.service 2>&1)"
         printf '%s\n' "${out}" | sed 's/^/    /'
         if [ -z "${out}" ]; then
@@ -606,7 +608,7 @@ t2b() {
     newtarget
     out="$(run_check)"; rc=$?
     printf '%s\n' "${out}" | tail -n 1 | sed 's/^/    /'
-    [ "$rc" = 0 ] && pass "T2b negative control: the userland's /etc/pacman.d without gnupg passes ($(ls "${m}/etc/pacman.d" | tr '\n' ' '))" \
+    [ "$rc" = 0 ] && pass "T2b negative control: the userland's /etc/pacman.d without gnupg passes ($(find "${m}/etc/pacman.d" -mindepth 1 -printf '%P ')))" \
         || fail "T2b negative control: a clean /etc/pacman.d fails the check (rc=${rc})"
 
     newtarget; path="${m}/etc/pacman.d/mirrorlist.orig"; xs --export-secret-keys "${fpr}" > "${path}"

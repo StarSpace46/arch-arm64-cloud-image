@@ -485,6 +485,8 @@ remove_target_keyring() {
 # "od -An -v -tu1" prints it: prints the offset of the first, if any. A header is taken as one when the packet's
 # version byte (3 to 6) and its public-key algorithm byte (an assigned number) follow it where RFC 4880 and
 # RFC 9580 put them. Text never matches: the header byte is not ASCII and the version byte is a control byte.
+# An awk program, so single-quoted on purpose
+# shellcheck disable=SC2016
 PGP_SECRET_PACKET_AWK='
 { for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
 END {
@@ -575,7 +577,12 @@ scan_target_keyring() {
         type="${rec%% *}"
         path="${rec#* }"
         case "${type}" in
-            d) [ -r "${path}" ] && [ -x "${path}" ] || { echo "  cannot read directory: ${path}" >&2; bad=1; } ;;
+            d)
+                if [ ! -r "${path}" ] || [ ! -x "${path}" ]; then
+                    echo "  cannot read directory: ${path}" >&2
+                    bad=1
+                fi
+                ;;
             f) file_has_no_secret_key "${path}" "${work}" || bad=1 ;;
             *) echo "  not a regular file or directory (type ${type}): ${path}" >&2; bad=1 ;;
         esac
