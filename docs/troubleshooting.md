@@ -59,6 +59,7 @@ Use `-bios /usr/share/AAVMF/AAVMF_CODE.fd` or equivalent.
 ### GPG key errors
 
 The image makes its own pacman keyring at first boot; if pacman reports a missing keyring, check `systemctl status pacman-keyring-init`.
+If that unit failed (`journalctl -u pacman-keyring-init` says why), cloud-init's config and final stages, which install user-data packages and run `runcmd`, were held back in that boot; SSH and the login still work, and the next boot tries the keyring again.
 
 ```bash
 sudo pacman -Sy archlinux-keyring

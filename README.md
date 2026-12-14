@@ -250,6 +250,7 @@ See [docs/troubleshooting.md](docs/troubleshooting.md) for common issues.
 sudo pacman -Sy archlinux-keyring && sudo pacman -Syu
 ```
 The image makes its own pacman keyring at first boot; if pacman reports a missing keyring, check `systemctl status pacman-keyring-init`.
+If that unit failed (`journalctl -u pacman-keyring-init` says why), cloud-init's config and final stages, which install user-data packages and run `runcmd`, were held back in that boot; SSH and the login still work, and the next boot tries the keyring again.
 
 **VMs made from images published before the first-boot keyring:** those images carry a pacman keyring made when the image was built, so every VM made from one has the same keyring master key, secret part included. Give such a VM a keyring of its own:
 ```bash

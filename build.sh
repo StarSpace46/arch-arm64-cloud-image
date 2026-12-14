@@ -11,7 +11,7 @@
 # - sfdisk (util-linux package)
 # - truncate (coreutils package)
 # - curl, pacman-key, pacman-conf (curl and pacman packages)
-# - gpgconf (gnupg package), shred (coreutils package)
+# - gpg, gpgconf (gnupg package), shred, od (coreutils package), awk (gawk package)
 
 set -euo pipefail
 
@@ -39,8 +39,14 @@ ALARM_KEY_URL="https://raw.githubusercontent.com/archlinuxarm/PKGBUILDs/ae2857c9
 # says "SigLevel = Required DatabaseOptional".
 BUILD_SIGLEVEL="PackageRequired PackageTrustedOnly DatabaseOptional DatabaseTrustedOnly"
 
-# First-boot keyring unit (see write_keyring_init_unit)
+# First-boot keyring unit and its helper (see write_keyring_init_unit)
 KEYRING_INIT_UNIT="pacman-keyring-init.service"
+KEYRING_INIT_HELPER="/usr/local/sbin/pacman-keyring-firstboot"
+# Units that use the keyring: they start only once the first-boot unit has succeeded or found a complete keyring
+KEYRING_CONSUMERS="archlinux-keyring-wkd-sync.service cloud-config.service cloud-final.service"
+
+# Set by check_target_keyring_absent alone, when it passes: the image's keyring was checked gone in this run
+TARGET_KEYRING_VERIFIED=0
 
 # Functions
 log() {
@@ -53,15 +59,31 @@ error() {
     exit 1
 }
 
+# Runs at most once (error calls it, then the EXIT trap calls it again) and never calls error. Whatever fails here
+# is logged and cleanup goes on: it always unmounts, detaches and removes the build keyring.
 cleanup() {
+    [ -z "${CLEANUP_DONE:-}" ] || return 0
+    CLEANUP_DONE=1
     log "Cleaning up..."
 
-    # Kill any processes using the mount point
-    if mountpoint -q "${MOUNT_DIR}" 2>/dev/null; then
+    # A raw image is kept after a failure only if its keyring was checked gone in this run: by
+    # check_target_keyring_absent, or here, by removing it and running the same check while the image is mounted.
+    # In every other case it is removed below.
+    local keep_raw=0 why=""
+    if [ "${TARGET_KEYRING_VERIFIED}" = 1 ]; then
+        keep_raw=1
+    elif mountpoint -q "${MOUNT_DIR}" 2>/dev/null; then
+        # Kill any processes using the mount point
         fuser -km "${MOUNT_DIR}" 2>/dev/null || true
         sleep 1
-        # A raw image kept after a failure must not hold a keyring either
-        remove_target_keyring || true
+        if remove_target_keyring && scan_target_keyring; then
+            keep_raw=1
+            log "No pacman keyring or secret key in the image"
+        else
+            why="its pacman keyring could not be removed, or the check for secret keys did not pass"
+        fi
+    else
+        why="the image is not mounted, so its pacman keyring was never checked in this run"
     fi
 
     # Sync before unmounting
@@ -79,12 +101,16 @@ cleanup() {
     fi
 
     # The build keyring and its configuration go whether or not the raw image is kept
-    remove_build_keyring
+    remove_build_keyring || log "Could not remove all of the build keyring under ${BUILD_DIR}"
 
-    # Don't delete BUILD_DIR if it contains RAW_IMAGE that finalize_image() needs
-    # Only clean up if finalize_image() hasn't run yet or has already cleaned up
+    if [ -f "${RAW_IMAGE:-/nonexistent}" ] && [ "${keep_raw}" = 0 ]; then
+        log "Removing the raw image: ${why}"
+        rm -f "${RAW_IMAGE}" || log "Could not remove the raw image ${RAW_IMAGE}"
+    fi
+
+    # Keep BUILD_DIR only while it holds a raw image kept above
     if [ ! -f "${RAW_IMAGE:-/nonexistent}" ]; then
-        rm -rf "${BUILD_DIR}"
+        rm -rf "${BUILD_DIR}" || log "Could not remove ${BUILD_DIR}"
     fi
 }
 
@@ -273,34 +299,47 @@ install_base_system() {
         ${UTILITY_PACKAGES}
 }
 
-# Write the unit that makes the VM's own pacman keyring at its first boot, under root, and enable it
+# Write the unit that makes the VM's own pacman keyring at its first boot, its helper and the drop-ins that make
+# the keyring's users wait for it, under root, and enable the unit
 write_keyring_init_unit() {
-    local root="$1"
-    mkdir -p "${root}/etc/systemd/system/multi-user.target.wants"
+    local root="$1" u
+    mkdir -p "${root}/etc/systemd/system/multi-user.target.wants" "${root}$(dirname "${KEYRING_INIT_HELPER}")"
     cat > "${root}/etc/systemd/system/${KEYRING_INIT_UNIT}" << 'UNIT_EOF'
 [Unit]
 Description=Initialize the pacman keyring on first boot
 Documentation=man:pacman-key(8)
-# The image ships no keyring, so each VM makes its own, with its own master key. The keyring is made under a
-# temporary name and renamed into place only when complete: this condition holds until a first boot has
-# finished it, and a later boot never replaces a keyring the VM has.
-ConditionPathExists=!/etc/pacman.d/gnupg
+# The image ships no keyring, so each VM makes its own, with its own master key. Whether to run is decided by
+# whether /etc/pacman.d/gnupg is a complete keyring, not by whether it exists (ExecCondition= below; what
+# "complete" means is in /usr/local/sbin/pacman-keyring-firstboot). An empty or partial directory, made by
+# anything else or left by an interrupted run, is moved aside and replaced; a complete keyring, made here or by
+# hand with pacman-key --init and --populate, is never replaced.
 # The keyring is written under /etc and populated from /usr/share/pacman/keyrings: both must be mounted.
 After=local-fs.target
+# The units below use the keyring. Each also carries a drop-in with Requires= and After= on this unit, so that it
+# starts only once this unit has succeeded or been skipped because the keyring is complete, and not at all in a
+# boot where this unit failed.
 # archlinux-keyring-wkd-sync refreshes the keys of an existing keyring. Its timer is Persistent=true, so on a VM
-# made from an older image it is overdue and starts at boot; it must find a complete keyring.
+# made from an older image it is overdue and starts at boot.
 Before=archlinux-keyring-wkd-sync.service
 # cloud-init's config and final stages can run pacman (packages, package_update_upgrade_install, runcmd). They
 # run when these units start, also where cloud-init-main.service hosts the stages.
 Before=cloud-config.service cloud-final.service
-# A first login finds pacman ready.
+# A first login finds pacman ready. Ordering only, no requirement: sshd starts whether or not this unit succeeds,
+# so that a VM whose keyring failed can still be reached and repaired.
 Before=sshd.service
 
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# What an interrupted first boot left behind
+# Exits 1 when the keyring is complete: the rest is skipped, the unit is not failed, and the units that require it
+# still start (systemd.service(5), ExecCondition=). Exits 0 to run; 255 (the keyring could not be read) fails it.
+ExecCondition=/usr/local/sbin/pacman-keyring-firstboot needed /etc/pacman.d/gnupg
+# An incomplete keyring in the way is moved aside, to a dated name beside it, and logged; never merged into
+ExecStartPre=/usr/local/sbin/pacman-keyring-firstboot set-aside /etc/pacman.d/gnupg
+# What an interrupted first boot left under the temporary name
 ExecStartPre=/usr/bin/rm -rf /etc/pacman.d/gnupg.firstboot
+# The keyring is made under a temporary name and renamed into place only when complete. If --init or --populate
+# fails, the unit fails (the journal says why), nothing is put in place, and the next boot runs it again.
 ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --init
 # Naming no keyring, --populate loads every keyring under /usr/share/pacman/keyrings, and fails if there is none
 ExecStart=/usr/bin/pacman-key --gpgdir /etc/pacman.d/gnupg.firstboot --populate
@@ -313,6 +352,103 @@ ExecStart=/usr/bin/sync --file-system /etc/pacman.d
 [Install]
 WantedBy=multi-user.target
 UNIT_EOF
+    cat > "${root}${KEYRING_INIT_HELPER}" << 'HELPER_EOF'
+#!/bin/bash
+# Used by pacman-keyring-init.service; written by the image build.
+#   pacman-keyring-firstboot needed DIR
+#       exits 0 if DIR is not a complete pacman keyring (the unit runs), 1 if it is (the unit is skipped), 255 if
+#       that cannot be told (the unit fails, and the next boot tries again)
+#   pacman-keyring-firstboot set-aside DIR
+#       moves an incomplete keyring at DIR aside, to DIR.incomplete-<UTC time>, and says so
+#
+# A complete keyring is what "pacman-key --init" and then "pacman-key --populate" leave, here or by hand. It has:
+#   - pubring.gpg and trustdb.gpg, not empty: --init writes both, and pacman-key's check_keyring refuses a
+#     keyring that cannot read either;
+#   - a secret key under private-keys-v1.d: --init makes the keyring's own master key, and --populate refuses
+#     to run without one;
+#   - in trustdb.gpg, an owner-trust value other than ultimate: --init gives only its own master key owner trust,
+#     and that is ultimate; --populate imports the shipped keyrings' owner trust (/usr/share/pacman/keyrings/
+#     *-trusted) and disables their revoked keys, neither of which is ultimate.
+# An empty or stray directory, or one left by --init alone, is not complete.
+set -u
+dir="${2:-}"
+[ -n "${dir}" ] || { echo "usage: pacman-keyring-firstboot needed|set-aside DIR" >&2; exit 255; }
+
+# 0: complete; 1: not complete; 2: cannot tell
+complete() {
+    local tmp out rc
+    [ -d "${dir}" ] || return 1
+    [ -s "${dir}/pubring.gpg" ] && [ -s "${dir}/trustdb.gpg" ] || return 1
+    compgen -G "${dir}/private-keys-v1.d/*.key" > /dev/null || return 1
+    # Read the owner trust from a copy, so that nothing is written into the keyring and no agent starts for it
+    tmp="$(mktemp -d)" || return 2
+    if ! cp -- "${dir}/trustdb.gpg" "${tmp}/trustdb.gpg"; then
+        rm -rf "${tmp}"
+        return 2
+    fi
+    out="$(gpg --homedir "${tmp}" --batch --no-autostart --no-permission-warning --export-ownertrust)"
+    rc=$?
+    gpgconf --homedir "${tmp}" --kill all > /dev/null 2>&1
+    rm -rf "${tmp}"
+    [ "${rc}" -eq 0 ] || return 2
+    printf '%s\n' "${out}" | grep -E '^[0-9A-Fa-f]+:[0-9]+:$' | grep -qv ':6:$' || return 1
+    return 0
+}
+
+case "${1:-}" in
+    needed)
+        complete
+        case $? in
+            0) echo "${dir} is a complete pacman keyring: nothing to do"; exit 1 ;;
+            1) echo "${dir} is not a complete pacman keyring: making one"; exit 0 ;;
+            *) echo "Could not read the owner trust of ${dir}" >&2; exit 255 ;;
+        esac
+        ;;
+    set-aside)
+        [ -e "${dir}" ] || [ -L "${dir}" ] || exit 0
+        complete
+        case $? in
+            0) echo "${dir} is a complete pacman keyring: not moving it" >&2; exit 1 ;;
+            1) ;;
+            *) echo "Could not read the owner trust of ${dir}: not moving it" >&2; exit 1 ;;
+        esac
+        base="${dir}.incomplete-$(date -u +%Y%m%dT%H%M%SZ)"
+        aside="${base}"
+        i=1
+        while [ -e "${aside}" ] || [ -L "${aside}" ]; do
+            aside="${base}.${i}"
+            i=$((i + 1))
+        done
+        # A gpg-agent something else started for it
+        if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
+            gpgconf --homedir "${dir}" --kill all > /dev/null 2>&1 || echo "Could not stop a gpg-agent for ${dir}" >&2
+        fi
+        mv --no-target-directory -- "${dir}" "${aside}" || { echo "Could not move ${dir} aside" >&2; exit 1; }
+        echo "Moved an incomplete pacman keyring aside: ${aside}"
+        ;;
+    *)
+        echo "usage: pacman-keyring-firstboot needed|set-aside DIR" >&2
+        exit 255
+        ;;
+esac
+HELPER_EOF
+    chmod 755 "${root}${KEYRING_INIT_HELPER}"
+    # The drop-ins. systemd.unit(5): with Requires= and After= on a unit, this unit is not started if that unit
+    # fails to start; a unit skipped because a condition was not met is not failed, so the units that require it
+    # still start (systemd.service(5): an ExecCondition= command exiting 1 to 254 skips the unit, not failed).
+    # Requires=, not Requisite=: Requisite= fails at once unless the unit is already active, and a skipped unit is
+    # not active. With Requires=, a consumer started later in the boot (the wkd-sync timer) runs the unit again.
+    for u in ${KEYRING_CONSUMERS}; do
+        mkdir -p "${root}/etc/systemd/system/${u}.d"
+        cat > "${root}/etc/systemd/system/${u}.d/pacman-keyring.conf" << DROPIN_EOF
+# Written by the image build: this unit uses the VM's pacman keyring, which ${KEYRING_INIT_UNIT} makes at first
+# boot. It starts only once that unit has succeeded, or been skipped because the keyring is complete; in a boot
+# where that unit failed, it does not start (systemd.unit(5), Requires= with After=).
+[Unit]
+Requires=${KEYRING_INIT_UNIT}
+After=${KEYRING_INIT_UNIT}
+DROPIN_EOF
+    done
     ln -sf "/etc/systemd/system/${KEYRING_INIT_UNIT}" \
         "${root}/etc/systemd/system/multi-user.target.wants/${KEYRING_INIT_UNIT}"
 }
@@ -325,27 +461,136 @@ setup_first_boot_keyring() {
     write_keyring_init_unit "${MOUNT_DIR}"
 }
 
-# Remove any pacman keyring from the image. With pacstrap -G none should be there; this makes sure.
+# Remove any pacman keyring from the image. With pacstrap -G none should be there; this makes sure. Returns
+# non-zero if any part of the removal failed or the keyring is still there.
 remove_target_keyring() {
-    local dir="${MOUNT_DIR}/etc/pacman.d/gnupg"
+    local dir="${MOUNT_DIR}/etc/pacman.d/gnupg" rc=0
     if [ -e "${dir}" ] || [ -L "${dir}" ]; then
         log "Removing a pacman keyring from the image (each VM makes its own at first boot)..."
-        gpgconf --homedir "${dir}" --kill all 2>/dev/null || true
-        # Overwrite the files before removing them
-        find "${dir}" -type f -exec shred --remove -- {} + 2>/dev/null || true
-        rm -rf "${dir}"
+        if [ -d "${dir}" ] && [ ! -L "${dir}" ]; then
+            gpgconf --homedir "${dir}" --kill all || { log "Could not stop a gpg-agent for ${dir}"; rc=1; }
+            # Overwrite the files before removing them
+            find "${dir}" -type f -exec shred --remove -- {} + || { log "Could not overwrite every file in ${dir}"; rc=1; }
+        fi
+        rm -rf -- "${dir}" || rc=1
+        if [ -e "${dir}" ] || [ -L "${dir}" ]; then
+            log "Could not remove ${dir}"
+            rc=1
+        fi
     fi
+    return "${rc}"
 }
 
-# Fail the build if the image holds a pacman keyring or any secret key under /etc/pacman.d
-check_target_keyring_absent() {
-    local dir="${MOUNT_DIR}/etc/pacman.d" found
-    if [ -e "${dir}/gnupg" ] || [ -L "${dir}/gnupg" ]; then
-        error "The image still holds a pacman keyring: ${dir}/gnupg"
+# OpenPGP secret-key (tag 5) and secret-subkey (tag 7) packet headers, at any offset in a byte stream given as
+# "od -An -v -tu1" prints it: prints the offset of the first, if any. A header is taken as one when the packet's
+# version byte (3 to 6) and its public-key algorithm byte (an assigned number) follow it where RFC 4880 and
+# RFC 9580 put them. Text never matches: the header byte is not ASCII and the version byte is a control byte.
+PGP_SECRET_PACKET_AWK='
+{ for (i = 1; i <= NF; i++) b[n++] = $i + 0 }
+END {
+    split("1 2 3 16 17 18 19 20 21 22 25 26 27 28", a, " ")
+    for (k in a) alg[a[k]] = 1
+    for (i = 0; i < n; i++) {
+        c = b[i]; p = -1
+        if (c == 197 || c == 199) {
+            # New format: 0xC0 | tag; one-, two- or five-octet length
+            l = b[i + 1]
+            if (l < 192) p = i + 2; else if (l < 224) p = i + 3; else if (l == 255) p = i + 6
+        } else if ((c >= 148 && c <= 151) || (c >= 156 && c <= 159)) {
+            # Old format: 0x80 | tag << 2 | length type; one-, two-, four-octet or indeterminate length
+            t = c % 4
+            if (t == 0) p = i + 2; else if (t == 1) p = i + 3; else if (t == 2) p = i + 5; else p = i + 1
+        }
+        if (p < 0 || p >= n) continue
+        v = b[p]
+        if ((v == 4 || v == 5 || v == 6) && ((b[p + 5] "") in alg)) { print i; exit }
+        if (v == 3 && ((b[p + 7] "") in alg)) { print i; exit }
+    }
+}'
+
+# Look for secret-key material in one regular file, by its content: returns 1, saying why on stderr, if the file
+# holds any or cannot be read or parsed; 0 if it holds none. work is a private directory for this check.
+file_has_no_secret_key() {
+    local f="$1" work="$2" copy="$2/copy" home="$2/home" out rc
+    # Read once: a read error is seen here, and every look below reads the same bytes
+    if ! cat -- "${f}" > "${copy}"; then
+        echo "  cannot read: ${f}" >&2
+        return 1
     fi
-    found="$( { find "${dir}" \( -name 'private-keys-v1.d' -o -name 'secring.gpg' \) -print 2>/dev/null
-                grep -rlaE 'private-key|PRIVATE KEY' "${dir}" 2>/dev/null; } | sort -u | tr '\n' ' ' || true)"
-    [ -z "${found}" ] || error "The image holds secret key material under /etc/pacman.d: ${found}"
+    # A GnuPG private-key file (the private-keys-v1.d formats): an S-expression naming a private key, canonical
+    # "(11:private-key", "(21:protected-private-key" or advanced and extended "Key: (private-key"
+    grep -qaE '[(:]((protected|shadowed)-)?private-key' -- "${copy}"
+    rc=$?
+    case "${rc}" in
+        0) echo "  a GnuPG private-key file: ${f}" >&2; return 1 ;;
+        1) ;;
+        *) echo "  cannot search: ${f}" >&2; return 1 ;;
+    esac
+    # OpenPGP secret-key or secret-subkey packets in binary, at any offset (also after other content)
+    if ! out="$(od -An -v -tu1 -- "${copy}" | awk "${PGP_SECRET_PACKET_AWK}")"; then
+        echo "  cannot scan: ${f}" >&2
+        return 1
+    fi
+    if [ -n "${out}" ]; then
+        echo "  an OpenPGP secret-key packet at byte ${out}: ${f}" >&2
+        return 1
+    fi
+    # The packets as gpg reads them: armored blocks anywhere in the file, binary from its start, compressed
+    # packets opened. gpg names secret-key packets ":secret key packet:" and secret-subkey packets
+    # ":secret sub key packet:". A file that is not OpenPGP data at all is fine; any other failure is not.
+    [ -d "${home}" ] || mkdir -m 700 "${home}"
+    out="$(LC_ALL=C gpg --homedir "${home}" --batch --no-autostart --no-permission-warning --list-packets -- "${copy}" 2> "${work}/gpg.err")"
+    rc=$?
+    if printf '%s\n' "${out}" | grep -qE '^:secret (sub )?key packet:'; then
+        echo "  OpenPGP secret-key material: ${f}" >&2
+        return 1
+    fi
+    if [ "${rc}" -ne 0 ] && ! grep -q 'no valid OpenPGP data found' "${work}/gpg.err"; then
+        echo "  cannot parse as OpenPGP data ($(head -n 1 "${work}/gpg.err")): ${f}" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Look at every entry under the image's /etc/pacman.d: says on stderr, and returns 1, if a pacman keyring is
+# there, if any file holds secret-key material (by content, whatever its name), if any entry is not a regular file
+# or a directory, or if anything cannot be read or the look itself fails. Never calls error, so that cleanup can
+# use it.
+scan_target_keyring() {
+    local dir="${MOUNT_DIR}/etc/pacman.d" work rec type path bad=0
+    if [ -e "${dir}/gnupg" ] || [ -L "${dir}/gnupg" ]; then
+        echo "  a pacman keyring: ${dir}/gnupg" >&2
+        bad=1
+    fi
+    if [ ! -d "${dir}" ] || [ -L "${dir}" ]; then
+        echo "  not a directory: ${dir}" >&2
+        return 1
+    fi
+    work="$(mktemp -d "${BUILD_DIR}/scan.XXXXXX")" || { echo "  could not make a work directory" >&2; return 1; }
+    if ! find "${dir}" -printf '%y %p\0' > "${work}/entries"; then
+        echo "  could not list every entry under ${dir}" >&2
+        bad=1
+    fi
+    while IFS= read -r -d '' rec; do
+        type="${rec%% *}"
+        path="${rec#* }"
+        case "${type}" in
+            d) [ -r "${path}" ] && [ -x "${path}" ] || { echo "  cannot read directory: ${path}" >&2; bad=1; } ;;
+            f) file_has_no_secret_key "${path}" "${work}" || bad=1 ;;
+            *) echo "  not a regular file or directory (type ${type}): ${path}" >&2; bad=1 ;;
+        esac
+    done < "${work}/entries"
+    gpgconf --homedir "${work}/home" --kill all > /dev/null 2>&1
+    rm -rf "${work}" || { echo "  could not remove ${work}" >&2; bad=1; }
+    return "${bad}"
+}
+
+# Fail the build if the image holds a pacman keyring or any secret key under /etc/pacman.d. Passing is recorded
+# for cleanup, which keeps a raw image after a later failure only if this passed.
+check_target_keyring_absent() {
+    scan_target_keyring \
+        || error "The image holds a pacman keyring or secret key material under /etc/pacman.d, or it could not be checked (listed above)"
+    TARGET_KEYRING_VERIFIED=1
     log "No pacman keyring or secret key in the image"
 }
 
@@ -565,7 +810,7 @@ main() {
     fi
 
     # Check for required tools
-    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf gpgconf shred; do
+    for cmd in qemu-img losetup partprobe blockdev sfdisk mkfs.vfat mkfs.ext4 pacstrap arch-chroot genfstab truncate curl pacman-key pacman-conf gpg gpgconf shred od awk; do
         if ! command -v "$cmd" &> /dev/null; then
             error "Required command not found: $cmd"
         fi
@@ -589,7 +834,7 @@ main() {
     configure_cloud_init
     optimize_image
     # After the last step that runs pacman in the image
-    remove_target_keyring
+    remove_target_keyring || error "Could not remove the pacman keyring from the image"
     check_target_keyring_absent
     finalize_image
 
