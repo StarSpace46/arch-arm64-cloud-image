@@ -75,9 +75,16 @@ error() {
 # is guarded: whatever fails is logged and cleanup goes on, so that it always unmounts, detaches, removes the build
 # keyring and decides on the raw image. It fails closed on the raw image: one not checked in this run is removed,
 # or emptied if it cannot be removed; if neither works, it says so on stderr and the script exits non-zero.
+# No write of its own can end it: every log and echo here is guarded (|| true), and the exit status does not
+# depend on any line being written. A write to a pipe whose reader has gone raises SIGPIPE, which would kill a
+# non-interactive bash outright (bash(1): its default disposition terminates the shell; no command and no trap
+# runs after it), so SIGPIPE is ignored from here on, as main also does for the whole run: such a write then
+# fails with EPIPE, as a write to a full device fails with ENOSPC, and is guarded like any other failure. The
+# functions it calls run in a condition or with || (errexit does not apply in them) and never call error.
 cleanup() {
     [ -z "${CLEANUP_DONE:-}" ] || return 0
     CLEANUP_DONE=1
+    trap '' PIPE
     log "Cleaning up..." || true
 
     # A raw image is kept after a failure only if it was checked in this run: by check_target_keyring_absent, or
@@ -88,11 +95,11 @@ cleanup() {
         keep_raw=1
     elif mountpoint -q "${MOUNT_DIR}" 2>/dev/null; then
         # Kill any processes using the mount point
-        fuser -km "${MOUNT_DIR}" 2>/dev/null || log "fuser found nothing to stop, or failed"
+        fuser -km "${MOUNT_DIR}" 2>/dev/null || log "fuser found nothing to stop, or failed" || true
         sleep 1 || true
         if remove_target_keyring && scan_target_known_keys && scan_target_keyring && mark_raw_image_verified; then
             keep_raw=1
-            log "Checked the image: no pacman keyring, nothing unaccounted for under /etc/pacman.d, no known key"
+            log "Checked the image: no pacman keyring, nothing unaccounted for under /etc/pacman.d, no known key" || true
         else
             why="its pacman keyring could not be removed, or the image did not pass the checks"
         fi
@@ -101,30 +108,30 @@ cleanup() {
     fi
 
     # Sync before unmounting
-    sync || log "sync failed"
+    sync || log "sync failed" || true
 
     # Try recursive unmount, fall back to lazy unmount if needed
     if ! umount -R "${MOUNT_DIR}" 2>/dev/null; then
-        log "Normal unmount failed, trying lazy unmount..."
-        umount -l "${MOUNT_DIR}" 2>/dev/null || log "Lazy unmount of ${MOUNT_DIR} failed (or it was not mounted)"
+        log "Normal unmount failed, trying lazy unmount..." || true
+        umount -l "${MOUNT_DIR}" 2>/dev/null || log "Lazy unmount of ${MOUNT_DIR} failed (or it was not mounted)" || true
     fi
 
     # Detach loop device if set
     if [ -n "${LOOP_DEV:-}" ]; then
-        losetup -d "${LOOP_DEV}" 2>/dev/null || log "Could not detach ${LOOP_DEV}"
+        losetup -d "${LOOP_DEV}" 2>/dev/null || log "Could not detach ${LOOP_DEV}" || true
     fi
 
     # The build keyring, its configuration and the known-key material go whether or not the raw image is kept
-    remove_build_keyring || log "Could not remove all of the build keyring under ${BUILD_DIR}"
+    remove_build_keyring || log "Could not remove all of the build keyring under ${BUILD_DIR}" || true
 
     if [ "${keep_raw}" = 0 ] && { [ -e "${RAW_IMAGE:-/nonexistent}" ] || [ -L "${RAW_IMAGE:-/nonexistent}" ]; }; then
-        log "Removing the raw image: ${why}"
-        rm -f -- "${RAW_IMAGE}" || log "Could not remove the raw image ${RAW_IMAGE}"
+        log "Removing the raw image: ${why}" || true
+        rm -f -- "${RAW_IMAGE}" || log "Could not remove the raw image ${RAW_IMAGE}" || true
         if [ -e "${RAW_IMAGE}" ] || [ -L "${RAW_IMAGE}" ]; then
             # A different permission from unlinking: emptying it removes the image's content
-            truncate -s 0 -- "${RAW_IMAGE}" || log "Could not truncate the raw image ${RAW_IMAGE}"
+            truncate -s 0 -- "${RAW_IMAGE}" || log "Could not truncate the raw image ${RAW_IMAGE}" || true
             if [ -f "${RAW_IMAGE}" ] && [ ! -L "${RAW_IMAGE}" ] && [ ! -s "${RAW_IMAGE}" ]; then
-                log "Emptied the raw image instead (zero bytes): ${RAW_IMAGE}"
+                log "Emptied the raw image instead (zero bytes): ${RAW_IMAGE}" || true
             else
                 echo "[ERROR] unverified image left: ${RAW_IMAGE}: it was not checked and must not be used" >&2 || true
                 CLEANUP_FAILED=1
@@ -134,7 +141,7 @@ cleanup() {
 
     # Keep BUILD_DIR only while it holds a raw image (kept above, or left)
     if [ ! -e "${RAW_IMAGE:-/nonexistent}" ] && [ ! -L "${RAW_IMAGE:-/nonexistent}" ]; then
-        rm -rf "${BUILD_DIR}" || log "Could not remove ${BUILD_DIR}"
+        rm -rf "${BUILD_DIR}" || log "Could not remove ${BUILD_DIR}" || true
     fi
 
     # An unverified image that could be neither removed nor emptied: the script exits non-zero, also from the
@@ -421,13 +428,24 @@ UNIT_EOF
 #       (gpg --edit-key, "disable"). So each fingerprint in each <name>-revoked that <name>.gpg holds must be in the
 #       keyring with the D flag (field 12 of its "pub" record). A fingerprint <name>.gpg does not hold is never
 #       imported by --populate, so it is not looked for.
+#   (d) every shipped key present: each primary key that <name>.gpg holds (the "fpr" record after each "pub" of
+#       gpg --show-keys --with-colons <name>.gpg, read from the shipped file at each run) is in the keyring
+#       (gpg --with-colons --list-keys). --populate imports every key of <name>.gpg, packagers' keys included,
+#       which are trusted only through the master keys' signatures, not listed in <name>-trusted.
+#   (e) no shipped key disabled unless revoked: none of those keys carries the D flag (field 12 of its "pub"
+#       record) unless its fingerprint is in <name>-revoked. --populate disables only those.
+#   (d) and (e) do not require any validity (field 2) of a key outside <name>-trusted: whether a packager's key
+#   is valid depends on its signatures by the master keys, and is pacman's to judge when it checks a package.
 # With no keyring under /usr/share/pacman/keyrings, nothing is complete (--populate refuses to run there).
 #
 # What setup does, by what the test finds:
 #   complete: nothing.
-#   (a) holds, (b) or (c) does not (for example --init without --populate, or keys the keyring package added or
-#   revoked since): pacman-key --populate in place, as the keyring package's own upgrade does, then the same test;
-#   setup fails if it still does not pass. A keyring whose master key works is never moved aside.
+#   (a) holds, (b), (c), (d) or (e) does not (for example --init without --populate, a shipped key deleted, or
+#   keys the keyring package added or revoked since): pacman-key --populate in place, as the keyring package's own
+#   upgrade does, then the same test; setup fails if it still does not pass. A keyring whose master key works is
+#   never moved aside. --populate imports and disables keys, it never enables one: a shipped key disabled by hand
+#   that <name>-revoked does not list stays disabled, so setup fails and the unit fails at each boot (a VM whose
+#   trust is managed by hand disables the unit).
 #   (a) does not hold (no directory, empty, stray, an interrupted --init, a master key that does not sign): a new
 #   keyring is made under DIR.firstboot with pacman-key --init and --populate and must pass the same test before
 #   anything else is done; only then is DIR moved aside, to DIR.incomplete-<UTC time>, and the new keyring renamed
@@ -441,7 +459,7 @@ keyrings=/usr/share/pacman/keyrings
 
 g_() { gpg --homedir "$1" --batch --no-permission-warning "${@:2}"; }
 
-# Test a copy of a keyring (see above). 0: complete; 1: (a) holds, (b) or (c) does not; 3: (a) does not hold.
+# Test a copy of a keyring (see above). 0: complete; 1: (a) holds, (b) to (e) do not all; 3: (a) does not hold.
 test_copy() {
     local g="$1" tmp="$2" secs ot keys fpr grip master="" k name v s flags level
     secs="$(g_ "$g" --with-colons --with-keygrip --list-secret-keys 2>/dev/null)" || return 3
@@ -466,7 +484,7 @@ test_copy() {
         want && /^grp:/ { print fpr, $10; want = 0 }')
     [ -n "${master}" ] || return 3
 
-    # (b) and (c), against what the shipped keyrings say
+    # (b) to (e), against what the shipped keyrings say
     compgen -G "${keyrings}/*.gpg" > /dev/null || return 1
     g_ "$g" --check-trustdb > /dev/null 2>&1 || return 1
     keys="$(g_ "$g" --with-colons --list-keys 2>/dev/null | awk -F: '
@@ -500,6 +518,19 @@ test_copy() {
                 case "${flags}" in x*D*) ;; *) return 1 ;; esac
             done < "${name}-revoked"
         fi
+        # (d) every primary key the shipped file holds is in the keyring; (e) none is disabled unless
+        # <name>-revoked lists it
+        while read -r fpr _; do
+            [ -n "${fpr}" ] || continue
+            flags="$(printf '%s\n' "${keys}" | awk -v f="${fpr}" '$1 == f { print "x" $3; exit }')"
+            [ -n "${flags}" ] || return 1
+            case "${flags}" in
+                x*D*)
+                    [ -f "${name}-revoked" ] || return 1
+                    awk -v f="${fpr}" '$1 == f { found = 1 } END { exit !found }' "${name}-revoked" || return 1
+                    ;;
+            esac
+        done <<< "${s}"
     done
     return 0
 }
@@ -871,15 +902,21 @@ check_build_keys_outside_target() {
 # 600), removed with the build keyring and never printed:
 #   names    the keygrip of each secret key file of the build keyring and of the host's keyring
 #            (private-keys-v1.d/<keygrip>.key; the host has none when it has no keyring, and that is logged);
-#   sums     the sha256 and size of each of those files (the host's files are only hashed, never copied);
-#   windows  fixed strings from the build key's binary secret export that do not occur in its public export:
-#            12-byte raw windows (none holding a newline or NUL byte), and 16-character base64 windows of the
-#            export at each of the three byte alignments. A base64 text of the export, wrapped at any width from
-#            60 to 76 columns, holds every one of its 16-character windows that does not cross a line end; the
-#            windows are taken back to back, so a line end falls inside at most one of them in each 64-character
-#            stretch of a line, and most of them stay whole.
+#   sums     the sha256 and size of each of those files;
+#   windows  fixed strings from the binary secret exports of the build keyring and of the host's keyring that
+#            occur in neither public export: 12-byte raw windows (none holding a newline or NUL byte), and
+#            16-character base64 windows of each export at each of the three byte alignments. A base64 text of an
+#            export, wrapped at any width from 60 to 76 columns (an ASCII-armored export among them), holds every
+#            one of its 16-character windows that does not cross a line end; the windows are taken back to back,
+#            so a line end falls inside at most one of them in each 64-character stretch of a line, and most of
+#            them stay whole.
+# The host's secret keys are exported from a copy of its keyring made under known-keys, never from the keyring
+# itself: gpg writes into the home it is given (its trust database, a random seed, an agent's sockets) and starts
+# an agent there, and nothing is to be written into, or started on, the host's keyring. The copy's agent is
+# stopped and the copy removed as soon as the exports are written; the exports stay under known-keys until
+# remove_build_keyring removes it.
 prepare_known_key_search() {
-    local kd="${BUILD_DIR}/known-keys" d f f_name hex pubhex b64 pub64 a i w n=0
+    local kd="${BUILD_DIR}/known-keys" d f f_name hex pubhex b64 pub64 a i w n=0 nf host_keys=0 src
     if ! { rm -rf "${kd}" && (umask 077 && mkdir "${kd}"); }; then
         error "Could not make ${kd}"
     fi
@@ -904,38 +941,72 @@ prepare_known_key_search() {
         [ -s "${kd}/export" ] && [ -s "${kd}/public" ] || exit 1
     ) || error "Could not prepare the search for the build's and the host's keys"
     grep -q . "${kd}/names" || error "The build keyring has no secret key file to look for"
-    # Raw windows, as hex, then written as bytes
-    hex="$(od -An -v -tx1 -- "${kd}/export" | tr -d ' \n')" || error "Could not read the build key's export"
-    pubhex="$(od -An -v -tx1 -- "${kd}/public" | tr -d ' \n')" || error "Could not read the build key's public export"
-    for ((i = 0; i + 24 <= ${#hex}; i += 24)); do
-        w="${hex:i:24}"
-        [[ "${pubhex}" == *"${w}"* ]] && continue
-        [[ "${w}" =~ ^(..)*(00|0a) ]] && continue
-        # shellcheck disable=SC2059 # the format is the window, written as \x escapes
-        printf "$(printf '%s' "${w}" | sed 's/../\\x&/g')\n" >> "${kd}/windows" || error "Could not write ${kd}/windows"
-        n=$((n + 1))
+    # The host's secret keys, exported from a copy of its keyring (see above)
+    if compgen -G "${HOST_GNUPG}/private-keys-v1.d/*.key" > /dev/null; then
+        host_keys=1
+        (
+            umask 077
+            cp -R -- "${HOST_GNUPG}" "${kd}/host-gnupg" || { echo "  could not copy the host keyring ${HOST_GNUPG}" >&2; exit 1; }
+            chmod 700 "${kd}/host-gnupg" || exit 1
+            # Sockets copied from the host's keyring would point at the host keyring's agent, not the copy's
+            find "${kd}/host-gnupg" -type s -delete || { echo "  could not remove the sockets from the copy" >&2; exit 1; }
+            rc=0
+            gpg --homedir "${kd}/host-gnupg" --batch --no-permission-warning --pinentry-mode loopback --passphrase '' \
+                --export-secret-keys > "${kd}/host-export" || rc=1
+            gpg --homedir "${kd}/host-gnupg" --batch --no-permission-warning --export > "${kd}/host-public" || rc=1
+            gpgconf --homedir "${kd}/host-gnupg" --kill all > /dev/null 2>&1
+            rm -rf -- "${kd}/host-gnupg" || { echo "  could not remove the copy of the host keyring" >&2; rc=1; }
+            [ "${rc}" = 0 ] || { echo "  gpg could not export the host keyring's keys from the copy" >&2; exit 1; }
+            [ -s "${kd}/host-export" ] \
+                || { echo "  the host keyring has secret key files, but no secret key could be exported from it" >&2; exit 1; }
+        ) || error "Could not export the host keyring's secret keys (${HOST_GNUPG}) for the search (said above)"
+    elif [ -d "${HOST_GNUPG}" ]; then
+        log "[known keys] the host keyring at ${HOST_GNUPG} has no secret key files: no export of it to look for"
+    fi
+    # Both public exports, for excluding windows that are not secret
+    pubhex=""
+    pub64=""
+    for f in "${kd}/public" "${kd}/host-public"; do
+        [ -f "${f}" ] || continue
+        pubhex+="$(od -An -v -tx1 -- "${f}" | tr -d ' \n')"$'\n' || error "Could not read the public export ${f}"
+        pub64+="$(for i in 0 1 2; do tail -c "+$((i + 1))" -- "${f}" | base64 -w 0; echo; done)"$'\n' \
+            || error "Could not encode the public export ${f}"
     done
-    # base64 windows at each alignment, skipping the first group (it depends on what precedes the export) and
-    # the last (padding)
-    for a in 0 1 2; do
-        b64="$(tail -c "+$((a + 1))" -- "${kd}/export" | base64 -w 0)" || error "Could not encode the build key's export"
-        pub64="$(for i in 0 1 2; do tail -c "+$((i + 1))" -- "${kd}/public" | base64 -w 0; echo; done)" \
-            || error "Could not encode the build key's public export"
-        for ((i = 4; i + 16 <= ${#b64} - 4; i += 16)); do
-            w="${b64:i:16}"
-            [[ "${pub64}" == *"${w}"* ]] && continue
-            printf '%s\n' "${w}" >> "${kd}/windows" || error "Could not write ${kd}/windows"
-            n=$((n + 1))
+    for src in export host-export; do
+        [ -f "${kd}/${src}" ] || continue
+        nf=0
+        # Raw windows, as hex, then written as bytes
+        hex="$(od -An -v -tx1 -- "${kd}/${src}" | tr -d ' \n')" || error "Could not read the ${src} of the known keys"
+        for ((i = 0; i + 24 <= ${#hex}; i += 24)); do
+            w="${hex:i:24}"
+            [[ "${pubhex}" == *"${w}"* ]] && continue
+            [[ "${w}" =~ ^(..)*(00|0a) ]] && continue
+            # shellcheck disable=SC2059 # the format is the window, written as \x escapes
+            printf "$(printf '%s' "${w}" | sed 's/../\\x&/g')\n" >> "${kd}/windows" || error "Could not write ${kd}/windows"
+            nf=$((nf + 1))
         done
+        # base64 windows at each alignment, skipping the first group (it depends on what precedes the export) and
+        # the last (padding)
+        for a in 0 1 2; do
+            b64="$(tail -c "+$((a + 1))" -- "${kd}/${src}" | base64 -w 0)" || error "Could not encode the ${src} of the known keys"
+            for ((i = 4; i + 16 <= ${#b64} - 4; i += 16)); do
+                w="${b64:i:16}"
+                [[ "${pub64}" == *"${w}"* ]] && continue
+                printf '%s\n' "${w}" >> "${kd}/windows" || error "Could not write ${kd}/windows"
+                nf=$((nf + 1))
+            done
+        done
+        [ "${nf}" -gt 0 ] || error "No search windows could be taken from the ${src} of the known keys"
+        n=$((n + nf))
     done
-    [ "${n}" -gt 0 ] || error "No search windows could be taken from the build key's export"
-    log "Prepared the search for $(wc -l < "${kd}/names") known secret key files and ${n} windows of the build key"
+    log "Prepared the search for $(wc -l < "${kd}/names") known secret key files and ${n} windows of the build key's$([ "${host_keys}" = 1 ] && echo " and the host keyring's") secret export"
 }
 
 # Search the whole mounted image for the known keys (prepare_known_key_search): fails, naming each path, for any
 # directory named private-keys-v1.d, any entry whose name holds one of the keygrips, any regular file whose
-# sha256 equals one of the key files', and any file holding one of the build key's windows (one grep -rFl pass,
-# raw bytes and base64). Errors fail the search. Never calls error, so that cleanup can use it.
+# sha256 equals one of the key files', and any file holding one of the windows of the build key's or the host
+# keyring's secret export (one grep -rFl pass, raw bytes and base64). Errors fail the search. Never calls error,
+# so that cleanup can use it.
 scan_target_known_keys() {
     local kd="${BUILD_DIR}/known-keys" bad=0 rc out grip sum size args=() p
     if [ ! -s "${kd}/names" ] || [ ! -s "${kd}/windows" ] || [ ! -f "${kd}/sums" ]; then
@@ -969,14 +1040,14 @@ scan_target_known_keys() {
             [ "${p%% *}" = "${sum}" ] && { echo "  a copy of a known secret key file: ${p#* }" >&2; bad=1; }
         done <<< "${out}"
     done < "${kd}/sums"
-    # The build key's windows, raw and base64, in one pass
+    # The windows of both exports, raw and base64, in one pass
     out="$(LC_ALL=C grep -rFl -f "${kd}/windows" -- "${MOUNT_DIR}")"
     rc=$?
     while IFS= read -r p; do
-        [ -n "${p}" ] && { echo "  holds the build key's secret export (raw or base64): ${p}" >&2; bad=1; }
+        [ -n "${p}" ] && { echo "  holds a known secret key's export (the build's or the host's; raw or base64): ${p}" >&2; bad=1; }
     done <<< "${out}"
     if [ "${rc}" -ne 0 ] && [ "${rc}" -ne 1 ]; then
-        echo "  the search for the build key's export failed (grep exit ${rc})" >&2
+        echo "  the search for the known secret keys' exports failed (grep exit ${rc})" >&2
         bad=1
     fi
     return "${bad}"
@@ -1229,6 +1300,9 @@ main() {
         fi
     done
 
+    # A write to a closed pipe fails with EPIPE instead of killing the script with SIGPIPE, which would run no
+    # cleanup at all (bash(1)): under set -e the failed write ends the build through the EXIT trap below.
+    trap '' PIPE
     # Setup cleanup trap. On INT or TERM, cleanup runs and the script exits non-zero: with the raw image removed or
     # emptied, a build that carried on after a signal would have nothing coherent to finish.
     trap cleanup EXIT
