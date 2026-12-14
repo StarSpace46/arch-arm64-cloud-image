@@ -10,7 +10,10 @@
 #   boot 1: --populate made to fail (no keyrings under /usr/share/pacman/keyrings): the unit fails, the units that
 #           need the keyring do not start, sshd does, and no keyring is put in place;
 #   boot 2: the keyrings back: the unit runs, then the units that need it;
-#   boot 3: the keyring complete: the unit is skipped, and the units that need it still start.
+#   boot 3: the keyring complete: the unit is skipped, and the units that need it still start;
+#   boot 4: a keyring left by --init alone (its master key works, the shipped keys missing): the unit populates it
+#           in place, keeping its master key, and the units that need it start after.
+# Boot 1 is also the failed remake: no keyring, the new one cannot be populated, nothing is renamed into place.
 # Positive control: a second container without the drop-ins, booted as boot 1: the units start although the unit
 # failed. The userland's architecture does not matter: this checks the units' dependencies, not an ARM64 boot.
 #
@@ -167,6 +170,40 @@ report "$M"
     || fail "T6 boot 3: only $(consumers_ran "$M") of the units that need the keyring started"
 [ "$(docker exec "$M" ls /etc/pacman.d/gnupg/private-keys-v1.d 2>/dev/null | tr '\n' ' ')" = "${keys2}" ] \
     && pass "T6 boot 3: the keyring is unchanged" || fail "T6 boot 3: the keyring changed"
+# For boot 4: a keyring made by --init alone
+docker exec "$M" bash -c 'rm -rf /etc/pacman.d/gnupg && pacman-key --init >/dev/null 2>&1; gpgconf --homedir /etc/pacman.d/gnupg --kill all' \
+    || fail "T6 could not plant an --init-only keyring"
+master() {
+    docker exec "$1" gpg --homedir /etc/pacman.d/gnupg --batch --no-permission-warning --with-colons --list-secret-keys 2>/dev/null \
+        | awk -F: '/^sec:/ { want = 1; next } want && /^fpr:/ { print $10; exit }'
+}
+fpr4="$(master "$M")"
+echo "  planted an --init-only keyring, master key ${fpr4}"
+stop "$M"
+
+# Boot 4: the --init-only keyring is populated in place
+boot "$M" normal || { fail "T6 boot 4: systemd did not come up"; exit 1; }
+report "$M"
+[ "$(prop "$M" "${UNIT}" ActiveState)" = active ] && [ "$(prop "$M" "${UNIT}" Result)" = success ] \
+    && pass "T6 boot 4: the keyring unit ran (the --init-only keyring is not complete) and succeeded" \
+    || fail "T6 boot 4: the keyring unit is $(prop "$M" "${UNIT}" ActiveState)/$(prop "$M" "${UNIT}" Result)"
+docker exec "$M" journalctl -b --no-pager -u "${UNIT}" 2>/dev/null | grep -iE 'in place|aside|new keyring' | sed 's/^/    | /'
+ready="$(prop "$M" "${UNIT}" ActiveEnterTimestampMonotonic)"
+for u in ${CONSUMERS}; do
+    start="$(prop "$M" "$u.service" InactiveExitTimestampMonotonic)"
+    if ran "$M" "$u" && [ "${start:-0}" -ge "${ready:-0}" ] && [ "${ready:-0}" -gt 0 ]; then
+        pass "T6 boot 4: $u started after the keyring unit finished (${start} >= ${ready} us)"
+    else
+        fail "T6 boot 4: $u ran=$(ran "$M" "$u" && echo yes || echo no), started at ${start:-?}, keyring ready at ${ready:-?}"
+    fi
+done
+if [ -n "${fpr4}" ] && [ "$(master "$M")" = "${fpr4}" ] && ! docker exec "$M" bash -c 'compgen -G "/etc/pacman.d/gnupg.incomplete-*"' >/dev/null; then
+    pass "T6 boot 4: the master key is the planted one, nothing moved aside (repaired in place)"
+else
+    fail "T6 boot 4: master key $(master "$M") (planted ${fpr4}), or the keyring was moved aside"
+fi
+docker exec "$M" "${HELPER}" needed /etc/pacman.d/gnupg >/dev/null 2>&1
+[ $? = 1 ] && pass "T6 boot 4: the keyring is now complete (the next boot skips the unit)" || fail "T6 boot 4: the keyring is still not complete"
 stop "$M"
 
 # Positive control: without the drop-ins, a failed keyring unit does not hold the units back
