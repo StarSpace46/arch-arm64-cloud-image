@@ -88,7 +88,7 @@ cleanup() {
     fi
 }
 
-# The private build keyring holds a secret key made for this build alone; it never outlives the build
+# The private build keyring holds a secret key made for this build alone: removed whenever the build exits
 remove_build_keyring() {
     local gpg_dir="${BUILD_DIR:?}/gnupg"
     if [ -d "${gpg_dir}" ]; then
