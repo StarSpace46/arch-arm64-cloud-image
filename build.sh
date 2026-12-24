@@ -52,7 +52,8 @@ KEYRING_CONSUMERS="archlinux-keyring-wkd-sync.service cloud-config.service cloud
 TARGET_KEYRING_VERIFIED=0
 # Set by check_target_known_keys when the search for the known keys over the whole image passes in this run
 TARGET_KNOWN_KEYS_ABSENT=0
-# Set by cleanup when an unverified raw image could be neither removed nor emptied: the script exits non-zero
+# Set by cleanup when an unverified raw image could be neither removed nor emptied, or when secret key material is
+# still there at its end: the script exits non-zero
 CLEANUP_FAILED=0
 
 # pacstrap copies the host's mirror list into the image (no -M); the host's own keyring holds secret key files
@@ -75,6 +76,10 @@ error() {
 # is guarded: whatever fails is logged and cleanup goes on, so that it always unmounts, detaches, removes the build
 # keyring and decides on the raw image. It fails closed on the raw image: one not checked in this run is removed,
 # or emptied if it cannot be removed; if neither works, it says so on stderr and the script exits non-zero.
+# Last, it looks whether any of the build's secret key material is still there (the build keyring; the known-key
+# search's exports and copy of the host's keyring), whatever the deletes answered: if so, it names it on stderr and
+# the script exits non-zero, also when a checked raw image is kept and after an otherwise successful run.
+# A signal cannot end it half way: INT, TERM and HUP are ignored from its start, for the commands it runs too.
 # No write of its own can end it: every log and echo here is guarded (|| true), and the exit status does not
 # depend on any line being written. A write to a pipe whose reader has gone raises SIGPIPE, which would kill a
 # non-interactive bash outright (bash(1): its default disposition terminates the shell; no command and no trap
@@ -83,8 +88,9 @@ error() {
 # functions it calls run in a condition or with || (errexit does not apply in them) and never call error.
 cleanup() {
     [ -z "${CLEANUP_DONE:-}" ] || return 0
+    # Before CLEANUP_DONE: a signal's own call of cleanup after it would return at once, and the script exit
+    trap '' PIPE INT TERM HUP
     CLEANUP_DONE=1
-    trap '' PIPE
     log "Cleaning up..." || true
 
     # A raw image is kept after a failure only if it was checked in this run: by check_target_keyring_absent, or
@@ -144,8 +150,18 @@ cleanup() {
         rm -rf "${BUILD_DIR}" || log "Could not remove ${BUILD_DIR}" || true
     fi
 
-    # An unverified image that could be neither removed nor emptied: the script exits non-zero, also from the
-    # EXIT trap after an otherwise successful run
+    # Read back after the last delete: what is there now decides, not what the deletes answered. The flag is set
+    # first, so that the exit status does not depend on the line being written.
+    local left
+    for left in "${BUILD_DIR}/gnupg" "${BUILD_DIR}/known-keys"; do
+        if [ -e "${left}" ] || [ -L "${left}" ]; then
+            CLEANUP_FAILED=1
+            echo "[ERROR] secret key material left: ${left}: it could not be deleted; delete it by hand" >&2 || true
+        fi
+    done
+
+    # An unverified image that could be neither removed nor emptied, or secret key material left: the script exits
+    # non-zero, also from the EXIT trap after an otherwise successful run
     if [ "${CLEANUP_FAILED}" = 1 ]; then
         exit 1
     fi
@@ -169,7 +185,9 @@ mark_raw_image_verified() {
     TARGET_KEYRING_VERIFIED=1
 }
 
-# The private build keyring holds a secret key made for this build alone: removed whenever the build exits
+# The private build keyring holds a secret key made for this build alone: removed whenever the build exits.
+# Returns non-zero if it or the known-key search's material is still there afterwards. Callers use it in a condition
+# or with ||, so that a delete that complains does not end it: what is left decides.
 remove_build_keyring() {
     local gpg_dir="${BUILD_DIR:?}/gnupg"
     if [ -d "${gpg_dir}" ]; then
@@ -1281,7 +1299,7 @@ finalize_image() {
     rm -f "${RAW_IMAGE}"
 
     # Clean up build directory, the build keyring first
-    remove_build_keyring
+    remove_build_keyring || error "Could not remove all of the build keyring under ${BUILD_DIR}"
     rm -rf "${BUILD_DIR}"
 
     log "Conversion complete"
