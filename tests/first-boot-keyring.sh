@@ -9,7 +9,8 @@
 # image (T2d); the build keyring kept outside the image (T5c); and a failed build fails closed on its raw image
 # (T4c). Then: every key the shipped keyring files hold is in the keyring, and none is disabled unless its keyring
 # revokes it (T1e); the host key's secret export searched for as the build key's is (T2e); and cleanup finishes
-# even when its own output cannot be written (T4d). T6, the unit and its consumers under a booting systemd, is tests/first-boot-keyring-boot.sh, run from the
+# even when its own output cannot be written (T4d), and says so and fails when it leaves secret key material behind
+# (T4e). T6, the unit and its consumers under a booting systemd, is tests/first-boot-keyring-boot.sh, run from the
 # host that runs the containers.
 #
 # Run as root in a disposable Arch Linux userland, for example a container started with --privileged:
@@ -1914,6 +1915,214 @@ t4d() {
     done
 }
 
+# --- T4e: secret key material a run could not delete is said, and the run fails --------------------------------
+# One case, set -e as build.sh runs, with main's own traps, the target not mounted. The build directory holds a
+# planted "gnupg" and "known-keys" (no real key; t4e_real uses real ones) and a raw image.
+# IMAGE: checked (kept under its checked name), unchecked (removed, then the build directory), or finished (the build
+#   goes through finalize_image, which removes the raw image, the keyring and the build directory by itself).
+# VIA: error, errexit (a step fails under set -e), exit0 (the EXIT trap after success), direct (cleanup called), or
+#   INT, TERM, HUP (the signal).
+# FAULT, on the names in STUCK (known-keys, gnupg):
+#   fail      deleting them fails and leaves them, also when the build directory is deleted around them;
+#   lie       the same, but the delete reports success;
+#   once      deleting them by name fails, deleting the whole build directory works;
+#   complain  deleting them by name reports failure but deletes them;
+#   signal    as Ctrl-C does, SIG reaches both the script and its running rm while known-keys is being deleted
+#             (with STUCK_TOO=1 that delete also fails).
+# ERR=closed: standard error is closed. Leaves stdout, stderr, status and calls (what cleanup released) in the case.
+t4e_case() {
+    local name="$1" d="${WORK}/t4e/$1" b="${WORK}/t4e/$1/build" m="${WORK}/t4e/$1/mnt"
+    mkdir -p "$b/gnupg/private-keys-v1.d" "$b/known-keys/host-gnupg" "$m" "$d/output"
+    echo planted > "$b/gnupg/private-keys-v1.d/planted.key"
+    echo planted > "$b/known-keys/export"
+    echo planted > "$b/known-keys/host-export"
+    echo planted > "$b/known-keys/host-gnupg/planted"
+    echo "[options]" > "$b/pacman.conf"
+    : > "$d/calls"
+    # shellcheck disable=SC2030 # this case's own subshell
+    (
+        exec > "$d/stdout" 2> "$d/stderr"
+        load_build "$b" "$m" || exit 97
+        OUTPUT_DIR="$d/output"
+        RAW_IMAGE="$b/test-image.raw"
+        [ "${IMAGE}" = unchecked ] && RAW_IMAGE="$b/test-image.unverified.raw"
+        [ "${IMAGE}" = unchecked ] || TARGET_KEYRING_VERIFIED=1
+        head -c 4096 /dev/urandom > "${RAW_IMAGE}"
+        LOOP_DEV=/dev/loop-test
+        mountpoint() { return 1; }
+        fuser() { :; }
+        sleep() { :; }
+        sync() { :; }
+        # A plain failure under set -e unwinds the functions before the EXIT trap runs: their locals, and the
+        # redirections of their calls, are gone there. So the stubs use this global, and exec redirects.
+        T4E_D="$d"
+        umount() { echo "umount" >> "${T4E_D}/calls"; }
+        losetup() { echo "losetup $1" >> "${T4E_D}/calls"; }
+        qemu-img() { echo converted > "${!#}"; }
+        rm() {
+            local t="${!#}" n s hit="" keep=()
+            for n in ${STUCK:-}; do
+                [ "$t" = "${T4E_D}/build/$n" ] && hit=1
+                [ "$t" = "${T4E_D}/build" ] && [ -e "${T4E_D}/build" ] && hit=1
+                keep+=(! -name "$n")
+            done
+            if [ "${FAULT:-}" = signal ] && [ "$t" = "${T4E_D}/build/known-keys" ]; then
+                s=0
+                if [ "${STUCK_TOO:-0}" = 1 ]; then s=1; else bash -c 'kill "-$1" $$; shift; exec rm "$@"' _ "${SIG}" "$@" || s=$?; fi
+                kill "-${SIG}" "${BASHPID}"
+                return "$s"
+            fi
+            if [ "${FAULT:-}" = signal ] && [ "${STUCK_TOO:-0}" != 1 ]; then hit=""; fi
+            if [ -z "${hit}" ] || [ -z "${FAULT:-}" ]; then command rm "$@"; return; fi
+            case "${FAULT}" in
+                complain) command rm "$@"; [ "$t" = "${T4E_D}/build" ] && return 0; echo "rm: (test) complains" >&2; return 1 ;;
+                once) if [ "$t" = "${T4E_D}/build" ]; then command rm "$@"; return; fi ;;
+                *) [ "$t" = "${T4E_D}/build" ] && find "${T4E_D}/build" -mindepth 1 -maxdepth 1 "${keep[@]}" -exec env rm -rf {} + ;;
+            esac
+            [ "${FAULT}" = lie ] && return 0
+            echo "rm: (test) cannot remove" >&2
+            return 1
+        }
+        set -euo pipefail
+        eval "$(sed -n "/^main() {/,/^}/{/^[[:space:]]*trap /p}" "${LOAD}")"
+        [ "${ERR:-}" = closed ] && exec 2>&-
+        [ "${IMAGE}" = finished ] && finalize_image
+        case "${VIA}" in
+            error) error "a step failed (test)" ;;
+            errexit) t4e_step() { false; }; t4e_step; echo "the build went on"; exit 0 ;;
+            exit0) exit 0 ;;
+            direct) cleanup ;;
+            *) kill "-${VIA}" "${BASHPID}"; echo "the build went on"; exit 0 ;;
+        esac
+    )
+    echo $? > "$d/status"
+}
+
+# Judge one case. WANT=left: every name in STUCK is still there, each named in an [ERROR] line on standard error
+# (not asked with ERR=closed), and the exit status is not 0. WANT=clean: nothing is left, no such line, and the
+# exit status is STATUS. Either way: the loop device detached, a checked image kept whole under its checked name,
+# an unchecked one gone, a finished build's image there.
+t4e_judge() {
+    local name="$1" what="$2" d="${WORK}/t4e/$1" b="${WORK}/t4e/$1/build" st n why=()
+    st="$(cat "$d/status")"
+    if [ "${WANT}" = left ]; then
+        [ "${st}" != 0 ] || why+=("exit status 0")
+        for n in ${STUCK}; do
+            [ -e "$b/$n" ] || why+=("(test) $n is gone, the case shows nothing")
+            [ "${ERR:-}" = closed ] || grep '^\[ERROR\]' "$d/stderr" | grep -qF "$b/$n" || why+=("no error line names $n")
+        done
+    else
+        [ "${st}" = "${STATUS}" ] || why+=("exit status ${st}, not ${STATUS}")
+        for n in known-keys gnupg; do [ ! -e "$b/$n" ] || why+=("$n left"); done
+        if grep -q '^\[ERROR\].*left' "$d/stderr"; then why+=("an error line says something is left"); fi
+    fi
+    grep -qx 'losetup -d' "$d/calls" || why+=("the loop device not detached")
+    grep -qx umount "$d/calls" || why+=("the target not unmounted")
+    case "${IMAGE}" in
+        checked) [ "$(stat -c %s "$b/test-image.raw" 2>/dev/null)" = 4096 ] || why+=("the checked image not kept") ;;
+        unchecked) [ -z "$(find "$b" -name '*.raw' 2>/dev/null)" ] || why+=("the unchecked image left") ;;
+        *) [ -s "$d/output/test-image.qcow2" ] || why+=("no converted image") ;;
+    esac
+    if [ "${#why[@]}" -eq 0 ]; then
+        pass "T4e ${what}: exit ${st}"
+    else
+        fail "T4e ${what}: $(printf '%s; ' "${why[@]}")exit ${st}"
+    fi
+}
+
+t4e_run() {
+    # A signal ignored when this shell started (under nohup, say) stays ignored: bash cannot undo it
+    case "$(trap -p "${SIG:-${VIA}}" 2>/dev/null)" in "trap -- ''"*) skip "T4e $2: ${SIG:-${VIA}} is ignored here"; return ;; esac
+    t4e_case "$1"
+    t4e_judge "$@"
+}
+
+# Real keys and a delete that really fails: the search's material made by prepare_known_key_search from a build
+# keyring and a host keyring, then held by a read-only mount; a checked image kept; the build ends well.
+t4e_real() {
+    local d="${WORK}/t4e/real" b="${WORK}/t4e/real/build" m="${WORK}/t4e/real/mnt" g st
+    mkdir -p "$b" "$m"
+    for g in "$b/gnupg" "$d/host/gnupg"; do
+        mkdir -p "$(dirname "$g")"
+        pacman-key --gpgdir "$g" --init >/dev/null 2>&1
+        gpgconf --homedir "$g" --kill all >/dev/null 2>&1
+    done
+    ( load_build "$b" "$m" && HOST_GNUPG="$d/host/gnupg" && prepare_known_key_search ) >/dev/null 2>&1
+    if [ ! -s "$b/known-keys/host-export" ]; then fail "T4e real keys: the host export could not be made"; return; fi
+    if ! { mount --bind "$b/known-keys" "$b/known-keys" && mount -o remount,bind,ro "$b/known-keys"; } 2>/dev/null; then
+        umount "$b/known-keys" 2>/dev/null
+        skip "T4e real keys: no mount here"
+        return
+    fi
+    echo raw > "$b/test-image.raw"
+    # shellcheck disable=SC2030 # this case's own subshell
+    (
+        load_build "$b" "$m" || exit 97
+        RAW_IMAGE="$b/test-image.raw"
+        TARGET_KEYRING_VERIFIED=1
+        umount() { :; }
+        set -euo pipefail
+        trap cleanup EXIT
+        exit 0
+    ) > "$d/stdout" 2> "$d/stderr"
+    st=$?
+    if [ "${st}" != 0 ] && [ -s "$b/known-keys/host-export" ] && [ -s "$b/test-image.raw" ] && [ ! -e "$b/gnupg" ] \
+        && grep '^\[ERROR\]' "$d/stderr" | grep -qF "$b/known-keys"; then
+        pass "T4e real keys, a read-only mount holds the host key's export, checked image kept, the build ends well: said, exit ${st}"
+    else
+        fail "T4e real keys, a read-only mount holds the host key's export: export $([ -s "$b/known-keys/host-export" ] && echo left || echo gone), $(grep -c '^\[ERROR\]' "$d/stderr") error lines, exit ${st}"
+    fi
+    umount "$b/known-keys"
+    rm -rf "$b" "$d/host"
+}
+
+t4e() {
+    echo "== T4e secret key material that could not be deleted is said, and the run fails"
+    if ! has_function cleanup; then fail "T4e build.sh has no cleanup"; return; fi
+    local i v f s c
+    # bash reports a case killed by HUP on its own standard error: dropped, a case's output is in its files
+    exec 8>&2 2>/dev/null
+    # What is left, on every way out
+    for i in checked unchecked; do
+        for v in error errexit exit0 direct INT TERM HUP; do
+            for f in "known-keys fail" "gnupg fail" "known-keys lie"; do
+                s="${f% *}"
+                WANT=left IMAGE=$i VIA=$v STUCK="$s" FAULT="${f#* }" t4e_run "${i}-${v}-${s}-${f#* }" "${s}: the delete ${f#* }s, ${i} image, via ${v}"
+            done
+        done
+    done
+    for f in "known-keys fail" "gnupg fail" "known-keys lie" "gnupg lie"; do
+        s="${f% *}"
+        WANT=left IMAGE=finished VIA=exit0 STUCK="$s" FAULT="${f#* }" t4e_run "finished-${s}-${f#* }" "${s}: the delete ${f#* }s, at the end of a build that worked"
+    done
+    WANT=left IMAGE=checked VIA=exit0 STUCK="known-keys gnupg" FAULT=fail t4e_run both "both deletes fail, checked image: both named"
+    t4e_real
+    # Standard error closed: nothing can be said, the exit status still tells
+    for i in checked unchecked finished; do
+        WANT=left IMAGE=$i VIA=exit0 STUCK=known-keys FAULT=fail ERR=closed t4e_run "closed-$i" "stderr closed, known-keys: the delete fails, ${i} image"
+    done
+    WANT=left IMAGE=checked VIA=INT STUCK=gnupg FAULT=fail ERR=closed t4e_run closed-INT "stderr closed, gnupg: the delete fails, checked image, via INT"
+    # The delete's own answer does not decide: one that works later, or complains and leaves nothing
+    WANT=clean STATUS=0 IMAGE=unchecked VIA=exit0 STUCK="known-keys gnupg" FAULT=once t4e_run once "deleted only with the whole build directory: nothing left, nothing said"
+    for i in checked finished; do
+        WANT=clean STATUS=0 IMAGE=$i VIA=exit0 STUCK="known-keys gnupg" FAULT=complain t4e_run "complain-$i" "the deletes complain but leave nothing, ${i} image: nothing said"
+    done
+    # A signal while cleanup deletes: cleanup finishes, or says what is left
+    for s in INT TERM HUP; do
+        WANT=clean STATUS=0 IMAGE=unchecked VIA=exit0 FAULT=signal SIG=$s t4e_run "during-$s" "${s} while known-keys is being deleted, unchecked image: cleanup finishes"
+    done
+    WANT=clean STATUS=1 IMAGE=checked VIA=error FAULT=signal SIG=INT t4e_run during-error "INT while known-keys is being deleted, checked image, via error: cleanup finishes"
+    WANT=left IMAGE=checked VIA=INT STUCK=known-keys FAULT=signal SIG=INT STUCK_TOO=1 t4e_run during-stuck "a second INT while known-keys is being deleted, and the delete fails"
+    # Negative control: an ordinary cleanup says nothing new and exits as before
+    for i in checked unchecked; do
+        for c in error:1 errexit:1 exit0:0 direct:0 INT:130 TERM:143 HUP:129; do
+            WANT=clean STATUS=${c#*:} IMAGE=$i VIA=${c%:*} t4e_run "control-${i}-${c%:*}" "control: the deletes work, ${i} image, via ${c%:*}"
+        done
+    done
+    WANT=clean STATUS=0 IMAGE=finished VIA=exit0 t4e_run control-finished "control: the deletes work, at the end of a build that worked"
+    exec 2>&8 8>&-
+}
+
 t1
 t1b
 t1c
@@ -1930,6 +2139,7 @@ t4
 t4b
 t4c
 t4d
+t4e
 t5
 t5c
 echo "== ${PASS} passed, ${FAIL} failed, ${SKIP} skipped"
